@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BUZZER &amp; BYTES: CLOUD ARENA · AWS SBG GNDU</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&family=JetBrains+Mono:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <!-- PeerJS for Zero-Database Host-as-Backend WebRTC Sync -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="geo-strip" aria-hidden="true">
+          <span class="geo-p"></span>
+          <span class="geo-g"></span>
+          <span class="geo-b"></span>
+          <span class="geo-o"></span>
+        </div>
+        <div class="brand-text">
+          <h1>BUZZER &amp; BYTES: CLOUD ARENA</h1>
+          <p>AWS Student Builder Group · Guru Nanak Dev University</p>
+        </div>
+      </div>
+
+      <div class="topbar-right" id="topbar-status">
+        <span class="pill" id="conn-pill">
+          <span class="dot" id="conn-dot"></span>
+          <span id="conn-text">Idle</span>
+        </span>
+        <button class="btn btn-sm hidden" id="glossary-btn" type="button">Cloud Glossary</button>
+        <span class="pill pill-dark hidden" id="identity-pill"></span>
+      </div>
+    </div>
+  </header>
+
+  <main id="app" class="container"></main>
+
+  <footer class="site-footer">
+    <span>AWS Student Builder Group, GNDU · Learn Cloud by Solving Real Disasters</span>
+    <span class="btn-row">
+      <a href="?mode=admin" id="admin-footer-link">Admin Access</a>
+      <span>·</span>
+      <a href="index.html" id="player-footer-link">Player Portal</a>
+    </span>
+  </footer>
+
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+
+  <script src="config.js"></script>
+  <script src="questions.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
