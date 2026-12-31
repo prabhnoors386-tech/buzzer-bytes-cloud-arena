@@ -1,36 +1,35 @@
-# BUZZER & BYTES: CLOUD ARENA (Static Web Platform)
+# BUZZER & BYTES: CLOUD ARENA (v2 — Mobile-Hardened & Patched)
 
-Zero-database, mobile-and-laptop responsive quiz & cloud-learning platform built for **AWS Student Builder Group · Guru Nanak Dev University (GNDU)**.
+Zero-database, mobile-and-laptop responsive quiz & cloud-learning platform for **AWS Student Builder Group · Guru Nanak Dev University (GNDU)**.
 
-## Files Included
-- `index.html` — Single entry point (Player Portal by default; `?mode=admin` for Live Admin Command Center).
-- `styles.css` — Light Clean Theme matching your printed 9×6 cm ID cards (white grid canvas, charcoal badges, AWS geometric accents, print-friendly Report Cards).
-- `config.js` — Encrypted SHA-256 Admin credential hash, default Room Code, and `ALLOW_SOLO_PRACTICE` future switch (`false` during event).
-- `questions.js` — Complete editable question bank (12 R1 MCQs, 8 R2 Case Studies, 5 R3 Short-Answer Cases with Model Answers & Keywords, and all R4 Specialist + Overview Crisis Tracks + Pocket Cloud Glossary).
-- `app.js` — Host-as-Backend PeerJS WebRTC node, `localStorage` caching + auto-purge of raw questions, offline Score-Code safety fallback, R3 fast grading, and printable Report Cards.
+## Files Included (7 Files)
+- `index.html` — Single entry point (`index.html` for Players; `index.html?mode=admin` for Live Admin). Does **not** load `questions.js`!
+- `styles.css` — Light Clean Theme matching your 9×6 cm ID cards, mobile tap optimization, reconnect banners & printable Report Cards.
+- `config.js` — Salted SHA-256 Admin hash (`ADMIN_AUTH_HASH`), Room Code, `ALLOW_SOLO_PRACTICE: false`, and STUN + ready-to-fill Metered/OpenRelay TURN block for Jio/Airtel mobile data.
+- `glossary.js` — Safe public Pocket Cloud Glossary (zero quiz answers).
+- `questions.js` — Admin-only balanced question bank (exact A/B/C/D parity across R1, R2, R4 Specialist & R4 Overview; dynamically injected **only** after Admin login or when Solo Practice is enabled).
+- `app.js` — Patched v2 engine with all live-event fixes.
+- `README.md` — Setup & mobile-network checklist.
 
-## 1. Lock Admin Access to Your Real Email + Passcode (Encrypted in Code)
-Your personal email and passcode are **never** stored in plain text in the repository:
-1. Open `index.html?mode=admin` in your browser.
-2. Click **"Generate Encrypted Hash"** at the bottom of the login box.
-3. Enter your personal email and a secret passcode/PIN.
-4. Copy the generated `ADMIN_AUTH_HASH: "...",` line and paste it into `config.js` replacing the default hash.
-*(Default starter login for quick local testing before you swap the hash: `admin@awssbggndu.dpdns.org` / PIN `2026`.)*
+## All Live-Event Fixes Included in v2
+1. **Round 4 Teammate Wipe Fixed:** `SUBMIT_R4_TRACK` sends `SUBMISSION_ACK` only to the submitting connection (`conn.send`), and `STATE_SYNC` never resets other teammates' active private workspaces.
+2. **Round 4 Role Claim Hardened:** Case-insensitive member matching (`"Aman"` == `"aman"`) + strictly 1 role per teammate.
+3. **Mobile Auto-Reconnect & Admin Retry:** Player auto-reconnects with exponential backoff, on screen unlock (`visibilitychange`), and on network recovery (`online`), plus a visible **Reconnect** button everywhere. Admin auto-retries PeerJS `unavailable-id` every 5s and auto-reconnects signaling.
+4. **Mobile Data CGNAT / TURN Ready:** `config.js` includes a ready-to-uncomment Metered OpenRelay TURN block (free 50 GB/mo) for Jio/Airtel 4G/5G + cafe Wi-Fi.
+5. **Zero Answer Leak to Players:** `index.html` no longer includes `questions.js` — it is dynamically injected only after `?mode=admin` verifies your SHA-256 hash. Round 2 also strips `correctIndex` from payloads and grades each locked case authoritatively on the Admin node.
+6. **Balanced A/B/C/D Options:**
+   - R1 (12 Qs): 3 A · 3 B · 3 C · 3 D
+   - R2 (8 Cases): 2 A · 2 B · 2 C · 2 D
+   - R4 Specialist (12 Qs): 3 A · 3 B · 3 C · 3 D
+   - R4 Overview (12 Qs): 3 A · 3 B · 3 C · 3 D
+   - Correct answers are never trivially the longest option.
+7. **Zero Input / Keyboard Wipes:** Option taps toggle `.selected` in-place (no scroll jump). Round 3 textarea never loses focus or closes mobile keyboards during timer/leaderboard broadcasts. Admin dashboard defers background re-renders while you type in settings/grading or have a modal open, updating top counters in-place instead.
+8. **Round 2 Timeout Modal Fix:** Auto-submit calls `closeModal()` first and the confirm button null-guards `roundCache`.
+9. **Dynamic Lobby Next-Round Brief:** Automatically advances past completed rounds instead of getting stuck on Round 1.
+10. **WhatsApp In-App Browser Clipboard Fallback:** `copyTextToClipboard()` falls back cleanly to `execCommand("copy")` if `navigator.clipboard` fails.
+11. **Duplicate Submission Guard:** Prevents overwriting scores or duplicating takeaways on accidental double-submits or re-imported `CA-SYNC:` codes (Admin gets an explicit overwrite confirmation prompt).
 
-## 2. Deploy in 60 Seconds
-Upload the 5 files (`index.html`, `styles.css`, `config.js`, `questions.js`, `app.js`) to **GitHub Pages**, **Vercel**, **Cloudflare Pages**, or a folder like `awssbggndu.dpdns.org/arena/`.
-
-## 3. Running the Live Event (No Screen Share Needed)
-1. Open `yoursite.com/?mode=admin` on your laptop and unlock with your email + passcode.
-2. Copy the **Player Join Link** (`yoursite.com/?room=CLOUD31`) and drop it in the event WhatsApp group or QR code.
-3. **One person per team** requests a Team ID (or you create one manually under *Teams & Approvals*). Hit **Approve** to issue their `CA-01` ID + 4-digit PIN.
-4. Customize **Rounds, Time & Points** anytime:
-   - **R1:** 12 MCQs · 20 or 25 min general timer · 0 negative marking.
-   - **R2:** 6 or 8 Case Studies · General timer · Mandatory confirm popup · 1st wrong = VOID, 2nd+ wrong = -50% marks.
-   - **R3:** 5 Short-Answer Cases · Dedicated timer per prompt · Best 4 of 5 count · Official Model Answer + green keyword highlighting in *R3 Grading*.
-   - **R4:** Silent Crisis Finale ("CampusKart") · 4-member teams take 4 Specialist Tracks; 3-member teams choose on screen between **Mode 3B** (Pick 3 of 4, auto-normalized to 100 pts) or **Mode 3C** (3 Overview Tracks) · Optional Elimination Cutoff converts low scores smoothly into **Observer / Learning Mode**.
-5. Between rounds, use **Break Mode**, **Teaching Debrief**, or toggle **Live Leaderboard on Player Phones**.
-6. At the end, click **Release Report Cards** so every team gets their final rank, personalized cloud takeaways, Print/Save button, and **Sign Out & Clear Device Cache** (plus you have **Export CSV**, **Backup JSON**, and **Force Clear All Devices**).
-
-## 4. Future Self-Practice Mode
-When the event is over, open `config.js` and change `ALLOW_SOLO_PRACTICE: false` to `true` so anyone visiting later can test themselves solo and learn cloud concepts.
+## Before Going Live (2-Minute Checklist)
+1. **Set your personal Admin Hash:** Open `index.html?mode=admin` → click **Generate Encrypted Hash** → paste into `config.js` as `ADMIN_AUTH_HASH`.
+2. **Mobile Data Reliability:** Either paste free TURN credentials from `https://www.metered.ca/tools/openrelay/` into `config.js`, OR put all <10 teams + your Host laptop on one mobile hotspot/Wi-Fi router.
+3. **Test on real Jio/Airtel phone:** Open Admin on laptop + Player on phone over mobile data, lock phone for 15 seconds, unlock, and verify auto-reconnect + Round 4 dual-phone submit!

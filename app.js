@@ -1,24 +1,35 @@
 /* ============================================================================
- * BUZZER & BYTES: CLOUD ARENA — Application Engine (Admin Node + Player Client)
+ * BUZZER & BYTES: CLOUD ARENA — Application Engine v2 (Mobile-Hardened)
  * Zero-Database Static Architecture · PeerJS WebRTC + localStorage Cache
+ *
+ * Key v2 Fixes:
+ *  1. SUBMIT_R4_TRACK acks ONLY the submitting conn (never wipes teammates!)
+ *  2. Round 4 role claim is case-insensitive & strictly 1 track per member
+ *  3. Player auto-reconnect (backoff + visibilitychange + online) & Reconnect UI
+ *  4. Admin auto-retry on PeerJS unavailable-id & auto-reconnect on disconnect
+ *  5. questions.js dynamically injected ONLY for authenticated Admin / Solo mode
+ *  6. In-place option selection & input-focus guard (no R3 keyboard drop / Admin wipe)
+ *  7. Round 2 timeout safely closes modal & guards null roundCache; zero answer leak
+ *  8. Lobby Next-Round brief dynamically advances past completed rounds
+ *  9. WhatsApp/HTTP clipboard fallback (execCommand) + duplicate submission guards
  * ============================================================================ */
 
 (function () {
   "use strict";
 
   const CFG = window.CLOUD_ARENA_CONFIG;
-  const DATA = window.CLOUD_ARENA_DATA;
 
-  const ADMIN_STORAGE_KEY = "ca_admin_ledger_v1";
-  const PLAYER_STORAGE_KEY = "ca_player_session_v1";
-  const PLAYER_CACHE_KEY = "ca_player_round_cache_v1";
-  const ADMIN_AUTH_SESSION_KEY = "ca_admin_authed_hash_v1";
+  const ADMIN_STORAGE_KEY = "ca_admin_ledger_v2";
+  const PLAYER_STORAGE_KEY = "ca_player_session_v2";
+  const PLAYER_CACHE_KEY = "ca_player_round_cache_v2";
+  const ADMIN_AUTH_SESSION_KEY = "ca_admin_authed_hash_v2";
 
   const $app = document.getElementById("app");
   const $modalRoot = document.getElementById("modal-root");
   const $toastRoot = document.getElementById("toast-root");
   const $connDot = document.getElementById("conn-dot");
   const $connText = document.getElementById("conn-text");
+  const $reconnectBtn = document.getElementById("reconnect-btn");
   const $glossaryBtn = document.getElementById("glossary-btn");
   const $identityPill = document.getElementById("identity-pill");
 
@@ -26,8 +37,11 @@
   const IS_ADMIN_MODE = params.get("mode") === "admin";
   const URL_ROOM = (params.get("room") || "").trim().toUpperCase();
 
+  let DATA = null; // Loaded dynamically ONLY when Admin authenticates or Solo Practice launches!
+  let questionsLoadPromise = null;
+
   /* ==========================================================================
-   * UTILITIES & ENCRYPTED SHA-256 AUTH (Works on HTTPS, localhost, AND file://)
+   * UTILITIES, DYNAMIC SCRIPT LOADER, CLIPBOARD FALLBACK & SHA-256 AUTH
    * ========================================================================== */
 
   function escapeHtml(str) {
@@ -37,6 +51,10 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function normalizeName(str) {
+    return String(str || "").trim().toLowerCase();
   }
 
   function formatTime(sec) {
@@ -50,7 +68,7 @@
     return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
 
-  function showToast(msg, duration = 3000) {
+  function showToast(msg, duration = 3200) {
     const el = document.createElement("div");
     el.className = "toast";
     el.textContent = msg;
@@ -64,6 +82,58 @@
   function setConnStatus(state, text) {
     $connDot.className = "dot " + (state === "online" ? "online" : state === "warn" ? "warn" : "offline");
     $connText.textContent = text;
+  }
+
+  function copyTextToClipboard(text, successMsg = "Copied!") {
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) showToast(successMsg);
+        else showToast("Could not auto-copy. Please select and copy manually.");
+      } catch (e) {
+        showToast("Could not auto-copy. Please select and copy manually.");
+      }
+    };
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  }
+
+  function ensureQuestionsLoaded() {
+    if (window.CLOUD_ARENA_DATA) {
+      DATA = window.CLOUD_ARENA_DATA;
+      return Promise.resolve(DATA);
+    }
+    if (questionsLoadPromise) return questionsLoadPromise;
+    questionsLoadPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "questions.js";
+      s.onload = () => {
+        DATA = window.CLOUD_ARENA_DATA;
+        if (DATA) resolve(DATA);
+        else reject(new Error("questions.js loaded without CLOUD_ARENA_DATA"));
+      };
+      s.onerror = () => {
+        questionsLoadPromise = null;
+        reject(new Error("Failed to load questions.js"));
+      };
+      document.body.appendChild(s);
+    });
+    return questionsLoadPromise;
   }
 
   function encodeSyncCode(obj) {
@@ -83,7 +153,6 @@
     return JSON.parse(json);
   }
 
-  // Pure-JS SHA-256 fallback so encrypted Admin login works even on file:// or plain HTTP LAN
   function sha256PureJS(ascii) {
     function rightRotate(value, amount) {
       return (value >>> amount) | (value << (32 - amount));
@@ -163,11 +232,15 @@
   }
 
   /* ==========================================================================
-   * SHARED MODALS (Glossary, Confirm, Hash Generator)
+   * SHARED MODALS (Glossary from safe glossary.js, Hash Generator)
    * ========================================================================== */
 
   function closeModal() {
     $modalRoot.innerHTML = "";
+  }
+
+  function isModalOpen() {
+    return $modalRoot.innerHTML.trim().length > 0;
   }
 
   function openModal(html) {
@@ -182,7 +255,8 @@
   }
 
   function openGlossaryModal() {
-    const items = DATA.meta.glossary.map((g) => `
+    const list = window.CLOUD_ARENA_GLOSSARY || [];
+    const items = list.map((g) => `
       <div style="padding:10px 0; border-bottom:1px solid #e5e7eb;">
         <div style="font-weight:800; font-size:0.9rem;">${escapeHtml(g.term)}</div>
         <div style="font-size:0.84rem; color:#475569; margin-top:2px;">${escapeHtml(g.analogy)}</div>
@@ -235,11 +309,10 @@
       const pn = document.getElementById("hg-pin").value.trim();
       if (!em || !pn) return showToast("Enter both email and passcode.");
       const h = await hashCredentials(em, pn);
-      document.getElementById("hg-hash-out").textContent = `ADMIN_AUTH_HASH: "${h}",`;
+      const line = `ADMIN_AUTH_HASH: "${h}",`;
+      document.getElementById("hg-hash-out").textContent = line;
       document.getElementById("hg-result").classList.remove("hidden");
-      document.getElementById("hg-copy").onclick = () => {
-        navigator.clipboard.writeText(`ADMIN_AUTH_HASH: "${h}",`).then(() => showToast("Hash copied! Paste into config.js"));
-      };
+      document.getElementById("hg-copy").onclick = () => copyTextToClipboard(line, "Hash copied! Paste into config.js");
     };
   }
 
@@ -257,6 +330,7 @@
       debriefNotes: "Listen in! We are walking through the real-world cloud fixes from the round we just finished.",
       showLeaderboardToPlayers: false,
       roundOrder: ["round1", "round2", "round3", "round4"],
+      completedRounds: [],
       roundSettings: {
         round1: { enabled: true, minutes: 20, pointsPerQ: 10 },
         round2: { enabled: true, minutes: 20, pointsPerQ: 20, caseCount: 8 },
@@ -272,7 +346,7 @@
         }
       },
       activeRoundId: null,
-      activeQuestionIdx: 0, // Used in Round 3 dedicated prompts
+      activeQuestionIdx: 0,
       timer: { running: false, paused: false, endsAt: null, remainingSec: 0 },
       nextTeamNumber: 1,
       pendingRequests: [],
@@ -289,12 +363,22 @@
     activeTab: "live",
     selectedR3PromptIdx: 0,
     tickHandle: null,
+    retryHandle: null,
+    retryCount: 0,
+    dirtyRounds: false,
+    pendingRender: false,
 
     init() {
       $app.classList.add("container-wide");
       document.getElementById("admin-footer-link").classList.add("hidden");
       $identityPill.textContent = "ADMIN NODE";
       $identityPill.classList.remove("hidden");
+
+      $reconnectBtn.textContent = "Retry Node";
+      $reconnectBtn.onclick = () => {
+        this.retryCount = 0;
+        this.startPeerNode();
+      };
 
       const authed = sessionStorage.getItem(ADMIN_AUTH_SESSION_KEY) === CFG.ADMIN_AUTH_HASH;
       if (!authed) {
@@ -303,6 +387,18 @@
         return;
       }
 
+      this.startAuthenticatedSession();
+    },
+
+    async startAuthenticatedSession() {
+      setConnStatus("warn", "Loading Bank...");
+      try {
+        await ensureQuestionsLoaded();
+      } catch (err) {
+        $app.innerHTML = `<div class="card card-strong"><h2 class="card-title">Could not load questions.js</h2><p class="card-subtitle">${escapeHtml(err.message)}</p></div>`;
+        return;
+      }
+      $app.classList.add("container-wide");
       this.loadLedger();
       this.startPeerNode();
       this.startTicker();
@@ -315,7 +411,7 @@
         <div class="card card-strong" style="max-width:480px; margin:28px auto;">
           <span class="event-badge">Encrypted Admin Access</span>
           <h2 class="card-title">Cloud Arena Command Center</h2>
-          <p class="card-subtitle">Enter your Admin Email &amp; Secret Passcode. Verified locally via salted SHA-256 hash — zero plain-text secrets stored in source code.</p>
+          <p class="card-subtitle">Enter your Admin Email &amp; Secret Passcode. Question bank loads ONLY after authentication succeeds.</p>
 
           <form id="admin-login-form" style="margin-top:16px;">
             <div class="field">
@@ -345,12 +441,8 @@
         const h = await hashCredentials(email, pin);
         if (h === CFG.ADMIN_AUTH_HASH) {
           sessionStorage.setItem(ADMIN_AUTH_SESSION_KEY, h);
-          $app.classList.add("container-wide");
-          this.loadLedger();
-          this.startPeerNode();
-          this.startTicker();
-          this.render();
           showToast("Admin Command Center unlocked!");
+          this.startAuthenticatedSession();
         } else {
           const err = document.getElementById("admin-login-err");
           err.textContent = "Invalid Admin Email or Passcode (hash mismatch).";
@@ -366,6 +458,7 @@
           const parsed = JSON.parse(raw);
           this.ledger = Object.assign(defaultAdminLedger(), parsed);
           this.ledger.roundSettings = Object.assign(defaultAdminLedger().roundSettings, parsed.roundSettings || {});
+          if (!Array.isArray(this.ledger.completedRounds)) this.ledger.completedRounds = [];
           return;
         }
       } catch (e) {}
@@ -392,25 +485,93 @@
       this.saveLedger();
     },
 
+    addMissedTakeaway(team, keyId, topic, takeaway) {
+      team.missedTakeaways = team.missedTakeaways || [];
+      const exists = team.missedTakeaways.some((x) => (keyId && x.id === keyId) || x.takeaway === takeaway);
+      if (!exists) {
+        team.missedTakeaways.push({ id: keyId || "", topic, takeaway });
+      }
+    },
+
+    /* ---------- Admin Input-Focus Protection (Never Wipes Unsaved Edits!) ---------- */
+    isEditing() {
+      if (isModalOpen()) return true;
+      if (this.activeTab === "rounds" && this.dirtyRounds) return true;
+      const ae = document.activeElement;
+      if (ae && $app.contains(ae)) {
+        const tag = (ae.tagName || "").toUpperCase();
+        if ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && !ae.readOnly) {
+          return true;
+        }
+      }
+      return false;
+    },
+
+    updateHeaderStatsInPlace() {
+      const L = this.ledger;
+      if (!L) return;
+      const teamsArr = Object.values(L.teams);
+      const onlineCount = teamsArr.filter((t) => t.online).length;
+      const readyCount = teamsArr.filter((t) => t.ready).length;
+      const pendingCount = L.pendingRequests.length;
+
+      const elAppr = document.getElementById("stat-approved");
+      if (elAppr) elAppr.innerHTML = `${teamsArr.length} <span style="font-size:0.8rem; color:#16a34a;">(${onlineCount} online · ${readyCount} ready)</span>`;
+
+      const elPend = document.getElementById("stat-pending");
+      if (elPend) {
+        elPend.textContent = String(pendingCount);
+        elPend.style.color = pendingCount ? "#d97706" : "#111";
+      }
+
+      const elTabTeams = document.getElementById("tab-teams-btn");
+      if (elTabTeams) elTabTeams.textContent = `Teams & Approvals${pendingCount ? ` (${pendingCount})` : ""}`;
+    },
+
+    scheduleRender() {
+      this.updateHeaderStatsInPlace();
+      if (this.isEditing()) {
+        this.pendingRender = true;
+        const ban = document.getElementById("admin-deferred-banner");
+        if (ban) ban.classList.remove("hidden");
+        return;
+      }
+      this.pendingRender = false;
+      this.render();
+    },
+
+    /* ---------- PeerJS Node with Auto-Retry on unavailable-id & Auto-Reconnect ---------- */
     startPeerNode() {
+      if (this.retryHandle) {
+        clearTimeout(this.retryHandle);
+        this.retryHandle = null;
+      }
       if (this.peer) {
         try { this.peer.destroy(); } catch (e) {}
+        this.peer = null;
       }
       if (typeof window.Peer === "undefined") {
         setConnStatus("offline", "PeerJS Offline (Score-Code Mode)");
+        $reconnectBtn.classList.remove("hidden");
         return;
       }
+
       const hostPeerId = "cloud-arena-host-" + this.ledger.roomCode.toUpperCase();
       setConnStatus("warn", "Starting Node...");
-      this.peer = new window.Peer(hostPeerId, CFG.PEER_CONFIG || {});
+      $reconnectBtn.classList.add("hidden");
 
-      this.peer.on("open", () => {
+      const peer = new window.Peer(hostPeerId, CFG.PEER_CONFIG || {});
+      this.peer = peer;
+
+      peer.on("open", () => {
+        this.retryCount = 0;
+        $reconnectBtn.classList.add("hidden");
         setConnStatus("online", "Room: " + this.ledger.roomCode);
         this.addLog("SYSTEM", "HOST", "Admin Node live on Room " + this.ledger.roomCode);
-        this.render();
+        this.scheduleRender();
       });
 
-      this.peer.on("connection", (conn) => {
+      peer.on("connection", (conn) => {
         this.conns[conn.peer] = conn;
         conn.on("data", (msg) => this.handlePeerMessage(conn, msg));
         conn.on("close", () => {
@@ -420,14 +581,36 @@
           if (tid && this.ledger.teams[tid]) {
             const stillConnected = Object.values(this.peerToTeam).includes(tid);
             this.ledger.teams[tid].online = stillConnected;
-            this.render();
+            this.scheduleRender();
           }
         });
       });
 
-      this.peer.on("error", (err) => {
+      peer.on("disconnected", () => {
+        setConnStatus("warn", "Reconnecting Signaling...");
+        $reconnectBtn.classList.remove("hidden");
+        try {
+          if (!peer.destroyed) peer.reconnect();
+        } catch (e) {}
+      });
+
+      peer.on("error", (err) => {
         console.warn("PeerJS host error:", err);
-        setConnStatus("offline", "Node Error (" + (err.type || "network") + ")");
+        const type = (err && err.type) || "network";
+        $reconnectBtn.classList.remove("hidden");
+
+        if (type === "unavailable-id" || type === "network" || type === "server-error" || type === "socket-error") {
+          this.retryCount++;
+          const delaySec = type === "unavailable-id" ? 5 : Math.min(10, 2 * this.retryCount);
+          setConnStatus("offline", type === "unavailable-id" ? `ID held — retrying in ${delaySec}s` : `Node Error (${type}) — retry ${delaySec}s`);
+          if (this.retryCount <= 18) {
+            this.retryHandle = setTimeout(() => this.startPeerNode(), delaySec * 1000);
+          } else {
+            showToast("PeerJS still holding Room ID. Click 'Change Room Code' or 'Retry Node'.", 5000);
+          }
+        } else {
+          setConnStatus("offline", "Node Error (" + type + ")");
+        }
       });
     },
 
@@ -446,7 +629,7 @@
             this.ledger.timer.endsAt = null;
             this.addLog("TIMER", "HOST", `Timer ended for ${this.ledger.activeRoundId}`);
             this.broadcastState();
-            this.render();
+            this.scheduleRender();
             return;
           }
         }
@@ -488,18 +671,8 @@
       if (!keys.length) return null;
       const maxPts = this.ledger.roundSettings.round4.maxPoints || 100;
       const mode = team.r4Mode || (team.size === 4 ? "4S" : "3B");
+      const totalPossible = mode === "3B" ? 9 : 12;
       let totalCorrect = 0;
-      let totalPossible = 12;
-      if (mode === "3B") {
-        // 3 chosen specialist tracks * 3 Qs each = 9 Qs normalized to maxPts (100)
-        totalPossible = 9;
-      } else if (mode === "3C") {
-        // 3 overview tracks * 4 Qs each = 12 Qs
-        totalPossible = 12;
-      } else {
-        // 4 specialist tracks * 3 Qs each = 12 Qs
-        totalPossible = 12;
-      }
       keys.forEach((tid) => {
         totalCorrect += subs[tid].correctCount || 0;
       });
@@ -519,7 +692,6 @@
       if (cfg4.cutoffMode === "points") {
         return this.getTeamPreR4Total(team) >= (Number(cfg4.minPoints) || 0);
       }
-      // topN mode
       const ranked = Object.values(this.ledger.teams)
         .map((t) => ({ id: t.teamId, pre: this.getTeamPreR4Total(t) }))
         .sort((a, b) => b.pre - a.pre);
@@ -551,7 +723,7 @@
         .sort((a, b) => b.total - a.total || a.teamId.localeCompare(b.teamId));
     },
 
-    /* ---------- Payload Push to Players (Cached on Player Devices) ---------- */
+    /* ---------- Payload Push to Players (ZERO Answers Sent!) ---------- */
     buildRoundPayloadForPlayers() {
       const rId = this.ledger.activeRoundId;
       if (!rId) return null;
@@ -576,9 +748,10 @@
           type: DATA.round2.type,
           rules: DATA.round2.rules,
           pointsPerQ: set.pointsPerQ,
-          // Include correctIndex & takeaway so player gets instant locked-case learning feedback
-          // (Raw cases are wiped from localStorage the moment the round finishes)
-          questions: DATA.round2.questions.slice(0, count)
+          // Stripped correctIndex & takeaway! Host validates each locked case in real time.
+          questions: DATA.round2.questions.slice(0, count).map((c) => ({
+            id: c.id, title: c.title, topic: c.topic, scenario: c.scenario, question: c.question, options: c.options
+          }))
         };
       }
       if (rId === "round3") {
@@ -621,10 +794,21 @@
       return null;
     },
 
-    buildNextRoundBrief() {
+    /* ---------- Fixed Lobby Brief: Dynamically Advances Past Completed Rounds ---------- */
+    buildNextRoundBrief(team) {
+      const doneSet = new Set(this.ledger.completedRounds || []);
       for (const rId of this.ledger.roundOrder) {
         if (!this.ledger.roundSettings[rId].enabled) continue;
-        // Pick first enabled round not yet completed by all teams, or active one
+        if (doneSet.has(rId)) continue;
+        if (team) {
+          if (rId === "round1" && team.scores.round1 !== null) continue;
+          if (rId === "round2" && team.scores.round2 !== null) continue;
+          if (rId === "round3" && Object.keys((team.submissions && team.submissions.round3) || {}).length >= DATA.round3.questions.length) continue;
+          if (rId === "round4") {
+            const needed = team.size === 4 ? 4 : 3;
+            if (Object.keys(team.r4Submissions || {}).length >= needed) continue;
+          }
+        }
         const meta = DATA[rId];
         const s = this.ledger.roundSettings[rId];
         let timing = "";
@@ -634,7 +818,16 @@
         if (rId === "round4") timing = `${s.minutesPerTrack} min per role · Max ${s.maxPoints} pts`;
         return { roundId: rId, title: meta.title, description: meta.description, rules: meta.rules, timing };
       }
-      return null;
+      return {
+        roundId: "done",
+        title: "All Rounds Completed!",
+        description: "Awesome work! Hang tight while the Host finalizes Round 3 grading and releases your Official Cloud Arena Report Cards.",
+        rules: [
+          "Review the Pocket Cloud Glossary while waiting.",
+          "Final scores & personalized takeaways arrive on your Report Card soon."
+        ],
+        timing: "Awaiting Report Card Release"
+      };
     },
 
     buildStateForTeam(teamId) {
@@ -667,7 +860,7 @@
           endsAt: this.ledger.timer.endsAt
         },
         roundPayload: this.ledger.phase === "round" ? this.buildRoundPayloadForPlayers() : null,
-        nextBrief: this.buildNextRoundBrief(),
+        nextBrief: this.buildNextRoundBrief(team),
         leaderboard: this.ledger.showLeaderboardToPlayers ? lb : null,
         team: {
           teamId: team.teamId,
@@ -680,6 +873,7 @@
           r4Mode: team.r4Mode,
           r4Claims: team.r4Claims || {},
           r4CompletedTracks: Object.keys(team.r4Submissions || {}),
+          r2LiveDecisions: team.r2LiveDecisions || {},
           submittedR1: team.scores.round1 !== null,
           submittedR2: team.scores.round2 !== null,
           submittedR3Prompts: Object.keys((team.submissions && team.submissions.round3) || {})
@@ -697,7 +891,6 @@
           unique.push(item);
         }
       });
-      // If they aced everything, give 3 core high-value takeaways
       if (unique.length < 3) {
         const defaults = [
           { topic: "Elasticity", takeaway: "Auto Scaling + Load Balancers absorb sudden traffic surges without manual reboots." },
@@ -743,7 +936,6 @@
           conn.send({ type: "REQ_ERROR", message: "Team name is required." });
           return;
         }
-        // Prevent duplicate pending from same peer
         this.ledger.pendingRequests = this.ledger.pendingRequests.filter((r) => r.peerId !== conn.peer);
         const reqId = "REQ-" + Math.random().toString(36).slice(2, 7).toUpperCase();
         this.ledger.pendingRequests.push({
@@ -757,7 +949,7 @@
         this.addLog("REGISTER", "PENDING", `Registration request from "${teamName}" (${size} members)`);
         conn.send({ type: "REQ_RECEIVED", reqId, teamName });
         showToast(`New team request: ${teamName}`);
-        this.render();
+        this.scheduleRender();
         return;
       }
 
@@ -771,10 +963,11 @@
         }
         this.peerToTeam[conn.peer] = teamId;
         team.online = true;
-        this.addLog("LOGIN", teamId, `${team.teamName} connected${msg.memberName ? " (" + msg.memberName + ")" : ""}`);
-        conn.send({ type: "LOGIN_OK", teamId, pin, memberName: msg.memberName || team.members[0] || "Leader" });
+        const cleanMember = String(msg.memberName || team.members[0] || "Leader").trim();
+        this.addLog("LOGIN", teamId, `${team.teamName} connected (${cleanMember})`);
+        conn.send({ type: "LOGIN_OK", teamId, pin, teamName: team.teamName, memberName: cleanMember });
         conn.send(this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
         return;
       }
 
@@ -789,31 +982,67 @@
         team.ready = !!msg.ready;
         this.saveLedger();
         this.sendToTeam(teamId, this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
         return;
       }
 
       if (msg.type === "SUBMIT_R1") {
-        this.processR1Submission(team, msg.answers || {});
-        this.sendToTeam(teamId, { type: "SUBMISSION_ACK", roundId: "round1", score: team.scores.round1, purgeCache: true });
+        const res = this.processR1Submission(team, msg.answers || {}, false);
+        this.sendToTeam(teamId, { type: "SUBMISSION_ACK", roundId: "round1", score: team.scores.round1, duplicate: !!res.duplicate, purgeCache: true });
         this.sendToTeam(teamId, this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
+        return;
+      }
+
+      if (msg.type === "LOCK_R2_CASE") {
+        const cid = msg.caseId;
+        const c = DATA.round2.questions.find((x) => x.id === cid);
+        if (!c) return;
+        team.r2LiveDecisions = team.r2LiveDecisions || {};
+        // Prevent changing an already-locked case
+        if (!team.r2LiveDecisions[cid]) {
+          const priorMistakes = Object.values(team.r2LiveDecisions).filter((d) => d.outcome === "void" || d.outcome === "penalty").length;
+          let outcome = "skipped";
+          if (!msg.skipped && msg.selectedIndex != null) {
+            if (Number(msg.selectedIndex) === c.correctIndex) {
+              outcome = "correct";
+            } else {
+              outcome = priorMistakes === 0 ? "void" : "penalty";
+            }
+          }
+          team.r2LiveDecisions[cid] = {
+            skipped: !!msg.skipped,
+            selectedIndex: msg.skipped ? null : Number(msg.selectedIndex),
+            outcome,
+            takeaway: c.takeaway
+          };
+          this.saveLedger();
+        }
+        const saved = team.r2LiveDecisions[cid];
+        conn.send({
+          type: "R2_CASE_RESULT",
+          caseId: cid,
+          skipped: saved.skipped,
+          selectedIndex: saved.selectedIndex,
+          outcome: saved.outcome,
+          takeaway: saved.takeaway
+        });
         return;
       }
 
       if (msg.type === "SUBMIT_R2") {
-        this.processR2Submission(team, msg.decisions || {});
-        this.sendToTeam(teamId, { type: "SUBMISSION_ACK", roundId: "round2", score: team.scores.round2, purgeCache: true });
+        const res = this.processR2Submission(team, msg.decisions || {}, false);
+        this.sendToTeam(teamId, { type: "SUBMISSION_ACK", roundId: "round2", score: team.scores.round2, duplicate: !!res.duplicate, purgeCache: true });
         this.sendToTeam(teamId, this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
         return;
       }
 
       if (msg.type === "SUBMIT_R3_Q") {
-        this.processR3Submission(team, msg.qId, msg.text || "");
-        this.sendToTeam(teamId, { type: "SUBMISSION_ACK", roundId: "round3", qId: msg.qId, purgeCache: true });
+        const res = this.processR3Submission(team, msg.qId, msg.text || "", false);
+        this.sendToTeam(teamId, { type: "SUBMISSION_ACK", roundId: "round3", qId: msg.qId, duplicate: !!res.duplicate, purgeCache: true });
         this.sendToTeam(teamId, this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
         return;
       }
 
@@ -826,66 +1055,102 @@
           }
         }
         this.sendToTeam(teamId, this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
         return;
       }
 
       if (msg.type === "CLAIM_R4_TRACK") {
         const trackId = msg.trackId;
         const memberName = String(msg.memberName || "Member").trim();
+        const myNorm = normalizeName(memberName);
         team.r4Claims = team.r4Claims || {};
-        if (team.r4Claims[trackId] && team.r4Claims[trackId] !== memberName) {
+        team.r4Submissions = team.r4Submissions || {};
+
+        if (team.r4Submissions[trackId]) {
+          conn.send({ type: "TRACK_CLAIM_ERR", message: "This role has already been submitted!" });
+          return;
+        }
+
+        // Case-insensitive check if track is claimed by someone else
+        if (team.r4Claims[trackId] && normalizeName(team.r4Claims[trackId]) !== myNorm) {
           conn.send({ type: "TRACK_CLAIM_ERR", message: `Already claimed by ${team.r4Claims[trackId]}. Pick another role!` });
           return;
         }
-        // Prevent 3B team from claiming 4th track
+
+        // Enforce strictly 1 track per member (case-insensitive)
+        const myOtherTrack = Object.entries(team.r4Claims).find(
+          ([tid, owner]) => tid !== trackId && normalizeName(owner) === myNorm
+        );
+        if (myOtherTrack) {
+          conn.send({ type: "TRACK_CLAIM_ERR", message: `You already locked another role ("${myOtherTrack[0]}"). Each teammate takes only 1 role!` });
+          return;
+        }
+
+        // Prevent Mode 3B team from claiming a 4th track
         const mode = team.r4Mode || (team.size === 4 ? "4S" : "3B");
         const existingClaimed = Object.keys(team.r4Claims).length;
         if (mode === "3B" && !team.r4Claims[trackId] && existingClaimed >= 3) {
           conn.send({ type: "TRACK_CLAIM_ERR", message: "Mode 3B allows picking 3 of the 4 tracks." });
           return;
         }
-        team.r4Claims[trackId] = memberName;
-        this.addLog("R4_CLAIM", teamId, `${memberName} locked role "${trackId}"`);
-        this.saveLedger();
+
+        if (!team.r4Claims[trackId]) {
+          team.r4Claims[trackId] = memberName;
+          this.addLog("R4_CLAIM", teamId, `${memberName} locked role "${trackId}"`);
+          this.saveLedger();
+        }
+        // Only send TRACK_CLAIM_OK to THIS teammate's connection!
         conn.send({ type: "TRACK_CLAIM_OK", trackId });
         this.sendToTeam(teamId, this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
         return;
       }
 
       if (msg.type === "SUBMIT_R4_TRACK") {
-        this.processR4TrackSubmission(team, msg.trackId, msg.memberName, msg.answers || {});
-        this.sendToTeam(teamId, { type: "SUBMISSION_ACK", roundId: "round4", trackId: msg.trackId, purgeCache: true });
+        const res = this.processR4TrackSubmission(team, msg.trackId, msg.memberName, msg.answers || {}, false);
+        // CRITICAL FIX: Ack ONLY the submitting connection (conn.send), NEVER sendToTeam!
+        conn.send({ type: "SUBMISSION_ACK", roundId: "round4", trackId: msg.trackId, duplicate: !!res.duplicate, purgeCache: true });
         this.sendToTeam(teamId, this.buildStateForTeam(teamId));
-        this.render();
+        this.scheduleRender();
         return;
       }
     },
 
-    processR1Submission(team, answers) {
+    /* ---------- Submission Processors (With Duplicate Guards!) ---------- */
+    processR1Submission(team, answers, force = false) {
+      if (!force && team.submissions.round1) {
+        this.addLog("DUP_GUARD", team.teamId, `Ignored duplicate Round 1 submission for ${team.teamName}`);
+        return { duplicate: true };
+      }
       const pts = Number(this.ledger.roundSettings.round1.pointsPerQ) || 10;
       let correct = 0;
-      team.missedTakeaways = team.missedTakeaways || [];
       DATA.round1.questions.forEach((q) => {
         if (Number(answers[q.id]) === q.correctIndex) {
           correct++;
         } else {
-          team.missedTakeaways.push({ topic: q.topic, takeaway: q.takeaway });
+          this.addMissedTakeaway(team, q.id, q.topic, q.takeaway);
         }
       });
       team.scores.round1 = correct * pts;
       team.submissions.round1 = { answers, correct, total: DATA.round1.questions.length, submittedAt: nowTimeStr() };
       this.addLog("SUBMIT_R1", team.teamId, `${team.teamName} scored ${team.scores.round1} pts (${correct}/${DATA.round1.questions.length})`);
       this.saveLedger();
+      return { duplicate: false };
     },
 
-    processR2Submission(team, decisions) {
+    processR2Submission(team, decisions, force = false) {
+      if (!force && team.submissions.round2) {
+        this.addLog("DUP_GUARD", team.teamId, `Ignored duplicate Round 2 submission for ${team.teamName}`);
+        return { duplicate: true };
+      }
       const s = this.ledger.roundSettings.round2;
       const pts = Number(s.pointsPerQ) || 20;
       const halfCut = Math.round(pts / 2);
       const count = Math.min(DATA.round2.questions.length, Number(s.caseCount) || 8);
       const cases = DATA.round2.questions.slice(0, count);
+
+      // Merge any server-verified live locks with submitted decisions (live locks take precedence)
+      const merged = Object.assign({}, decisions || {}, team.r2LiveDecisions || {});
 
       let score = 0;
       let mistakes = 0;
@@ -893,13 +1158,12 @@
       let voided = 0;
       let penalized = 0;
       let skipped = 0;
-      team.missedTakeaways = team.missedTakeaways || [];
 
       cases.forEach((c) => {
-        const dec = decisions[c.id];
+        const dec = merged[c.id];
         if (!dec || dec.skipped || dec.selectedIndex == null) {
           skipped++;
-          team.missedTakeaways.push({ topic: c.topic, takeaway: c.takeaway });
+          this.addMissedTakeaway(team, c.id, c.topic, c.takeaway);
           return;
         }
         if (Number(dec.selectedIndex) === c.correctIndex) {
@@ -907,7 +1171,7 @@
           score += pts;
         } else {
           mistakes++;
-          team.missedTakeaways.push({ topic: c.topic, takeaway: c.takeaway });
+          this.addMissedTakeaway(team, c.id, c.topic, c.takeaway);
           if (mistakes === 1) {
             voided++;
           } else {
@@ -918,14 +1182,19 @@
       });
 
       team.scores.round2 = score;
-      team.submissions.round2 = { decisions, correct, voided, penalized, skipped, submittedAt: nowTimeStr() };
+      team.submissions.round2 = { decisions: merged, correct, voided, penalized, skipped, submittedAt: nowTimeStr() };
       this.addLog("SUBMIT_R2", team.teamId, `${team.teamName} scored ${score} pts (${correct}✓, ${voided} void, ${penalized} half-cut, ${skipped} skip)`);
       this.saveLedger();
+      return { duplicate: false };
     },
 
-    processR3Submission(team, qId, text) {
+    processR3Submission(team, qId, text, force = false) {
       team.submissions.round3 = team.submissions.round3 || {};
       const existing = team.submissions.round3[qId];
+      if (!force && existing && existing.submittedAt && existing.submittedAt !== "Host Graded") {
+        this.addLog("DUP_GUARD", team.teamId, `Ignored duplicate R3 (${qId}) submission for ${team.teamName}`);
+        return { duplicate: true };
+      }
       team.submissions.round3[qId] = {
         text: String(text || "").trim(),
         submittedAt: nowTimeStr(),
@@ -933,25 +1202,29 @@
       };
       this.addLog("SUBMIT_R3", team.teamId, `${team.teamName} submitted ${qId}`);
       this.saveLedger();
+      return { duplicate: false };
     },
 
-    processR4TrackSubmission(team, trackId, memberName, answers) {
+    processR4TrackSubmission(team, trackId, memberName, answers, force = false) {
+      team.r4Submissions = team.r4Submissions || {};
+      if (!force && team.r4Submissions[trackId]) {
+        this.addLog("DUP_GUARD", team.teamId, `Ignored duplicate R4 (${trackId}) submission for ${team.teamName}`);
+        return { duplicate: true };
+      }
       const mode = team.r4Mode || (team.size === 4 ? "4S" : "3B");
       const tracks = mode === "3C" ? DATA.round4.overviewTracks : DATA.round4.specialistTracks;
       const track = tracks.find((t) => t.id === trackId);
-      if (!track) return;
+      if (!track) return { duplicate: false };
 
       let correctCount = 0;
-      team.missedTakeaways = team.missedTakeaways || [];
       track.questions.forEach((q) => {
         if (Number(answers[q.id]) === q.correctIndex) {
           correctCount++;
         } else {
-          team.missedTakeaways.push({ topic: track.pillar, takeaway: q.takeaway });
+          this.addMissedTakeaway(team, q.id, track.pillar, q.takeaway);
         }
       });
 
-      team.r4Submissions = team.r4Submissions || {};
       team.r4Submissions[trackId] = {
         memberName: memberName || "Member",
         answers,
@@ -963,6 +1236,7 @@
       const tag = this.isTeamR4Eligible(team) ? "" : " [OBSERVER]";
       this.addLog("SUBMIT_R4", team.teamId, `${team.teamName} (${memberName} · ${track.name}): ${correctCount}/${track.questions.length} → R4 Total ${team.scores.round4}${tag}`);
       this.saveLedger();
+      return { duplicate: false };
     },
 
     /* ---------- Admin Team Actions ---------- */
@@ -1015,10 +1289,11 @@
         members: cleanMembers,
         online: false,
         ready: false,
-        r4Override: "auto", // auto | in | out
+        r4Override: "auto",
         r4Mode: Number(size) === 4 ? "4S" : null,
         r4Claims: {},
         r4Submissions: {},
+        r2LiveDecisions: {},
         scores: { round1: null, round2: null, round3: null, round4: null, bonus: 0 },
         submissions: { round1: null, round2: null, round3: {}, round4: null },
         missedTakeaways: []
@@ -1036,6 +1311,8 @@
         showToast("Enable this round in Rounds & Weights first.");
         return;
       }
+      // Remove from completedRounds if Host explicitly re-launches it
+      this.ledger.completedRounds = (this.ledger.completedRounds || []).filter((id) => id !== roundId);
       this.ledger.phase = "round";
       this.ledger.activeRoundId = roundId;
       this.ledger.activeQuestionIdx = 0;
@@ -1111,6 +1388,13 @@
     },
 
     setPhase(phase, extra = {}) {
+      // When leaving an active round, mark it completed so Lobby brief advances to the NEXT round!
+      if (this.ledger.phase === "round" && phase !== "round" && this.ledger.activeRoundId) {
+        this.ledger.completedRounds = this.ledger.completedRounds || [];
+        if (!this.ledger.completedRounds.includes(this.ledger.activeRoundId)) {
+          this.ledger.completedRounds.push(this.ledger.activeRoundId);
+        }
+      }
       this.ledger.phase = phase;
       if (phase !== "round") {
         this.ledger.timer.running = false;
@@ -1143,7 +1427,6 @@
       showToast("Cache wipe sent to all connected devices!");
     },
 
-    /* ---------- Offline Score Code Import ---------- */
     openImportCodeModal() {
       openModal(`
         <div class="card-header">
@@ -1165,11 +1448,24 @@
           const payload = decodeSyncCode(document.getElementById("imp-code-input").value);
           const team = this.ledger.teams[String(payload.teamId || "").toUpperCase()];
           if (!team) return showToast("Team ID not found in Admin ledger: " + payload.teamId);
-          if (payload.roundId === "round1") this.processR1Submission(team, payload.answers || {});
-          else if (payload.roundId === "round2") this.processR2Submission(team, payload.decisions || {});
-          else if (payload.roundId === "round3") this.processR3Submission(team, payload.qId, payload.text || "");
-          else if (payload.roundId === "round4") this.processR4TrackSubmission(team, payload.trackId, payload.memberName, payload.answers || {});
+
+          // Duplicate guard with explicit Admin overwrite confirm
+          let alreadyExists = false;
+          if (payload.roundId === "round1" && team.submissions.round1) alreadyExists = true;
+          if (payload.roundId === "round2" && team.submissions.round2) alreadyExists = true;
+          if (payload.roundId === "round3" && team.submissions.round3 && team.submissions.round3[payload.qId]) alreadyExists = true;
+          if (payload.roundId === "round4" && team.r4Submissions && team.r4Submissions[payload.trackId]) alreadyExists = true;
+
+          if (alreadyExists && !confirm(`${team.teamName} already has a submission for ${payload.roundId.toUpperCase()}. Overwrite it?`)) {
+            return;
+          }
+
+          if (payload.roundId === "round1") this.processR1Submission(team, payload.answers || {}, true);
+          else if (payload.roundId === "round2") this.processR2Submission(team, payload.decisions || {}, true);
+          else if (payload.roundId === "round3") this.processR3Submission(team, payload.qId, payload.text || "", true);
+          else if (payload.roundId === "round4") this.processR4TrackSubmission(team, payload.trackId, payload.memberName, payload.answers || {}, true);
           else return showToast("Unknown round in sync code.");
+
           closeModal();
           this.broadcastState();
           this.render();
@@ -1180,7 +1476,6 @@
       };
     },
 
-    /* ---------- Export CSV & JSON Backup ---------- */
     exportCSV() {
       const lb = this.getLeaderboard();
       const header = ["Rank", "TeamID", "TeamName", "Size", "R1", "R2", "R3", "R4", "Bonus", "R4_Eligible", "Total"];
@@ -1211,8 +1506,14 @@
       const onlineCount = teamsArr.filter((t) => t.online).length;
       const readyCount = teamsArr.filter((t) => t.ready).length;
       const pendingCount = L.pendingRequests.length;
+      this.pendingRender = false;
 
       $app.innerHTML = `
+        <div class="sync-banner ${this.pendingRender ? "" : "hidden"}" id="admin-deferred-banner">
+          <span>Live student updates arrived while you were typing (your inputs were protected).</span>
+          <button class="btn btn-sm btn-orange" id="adm-refresh-now" type="button">Refresh View</button>
+        </div>
+
         <div class="grid-4" style="margin-bottom:14px;">
           <div class="stat-box">
             <div class="stat-label">Room Code</div>
@@ -1220,21 +1521,21 @@
           </div>
           <div class="stat-box">
             <div class="stat-label">Live Phase</div>
-            <div class="stat-value" style="font-size:1.05rem;">${escapeHtml(L.phase.toUpperCase())}${L.phase === "round" && L.activeRoundId ? " · " + escapeHtml(DATA[L.activeRoundId].shortTitle) : ""}</div>
+            <div class="stat-value" id="stat-phase" style="font-size:1.05rem;">${escapeHtml(L.phase.toUpperCase())}${L.phase === "round" && L.activeRoundId ? " · " + escapeHtml(DATA[L.activeRoundId].shortTitle) : ""}</div>
           </div>
           <div class="stat-box">
             <div class="stat-label">Approved Teams</div>
-            <div class="stat-value">${teamsArr.length} <span style="font-size:0.8rem; color:#16a34a;">(${onlineCount} online · ${readyCount} ready)</span></div>
+            <div class="stat-value" id="stat-approved">${teamsArr.length} <span style="font-size:0.8rem; color:#16a34a;">(${onlineCount} online · ${readyCount} ready)</span></div>
           </div>
           <div class="stat-box">
             <div class="stat-label">Pending Requests</div>
-            <div class="stat-value" style="color:${pendingCount ? "#d97706" : "#111"};">${pendingCount}</div>
+            <div class="stat-value" id="stat-pending" style="color:${pendingCount ? "#d97706" : "#111"};">${pendingCount}</div>
           </div>
         </div>
 
         <div class="tabs">
           <button class="tab-btn ${this.activeTab === "live" ? "active" : ""}" data-tab="live">Live Control</button>
-          <button class="tab-btn ${this.activeTab === "teams" ? "active" : ""}" data-tab="teams">Teams &amp; Approvals ${pendingCount ? `(${pendingCount})` : ""}</button>
+          <button class="tab-btn ${this.activeTab === "teams" ? "active" : ""}" id="tab-teams-btn" data-tab="teams">Teams &amp; Approvals${pendingCount ? ` (${pendingCount})` : ""}</button>
           <button class="tab-btn ${this.activeTab === "rounds" ? "active" : ""}" data-tab="rounds">Rounds, Time &amp; Points</button>
           <button class="tab-btn ${this.activeTab === "r3" ? "active" : ""}" data-tab="r3">R3 Grading</button>
           <button class="tab-btn ${this.activeTab === "lb" ? "active" : ""}" data-tab="lb">Leaderboard &amp; Logs</button>
@@ -1243,9 +1544,15 @@
         <div id="admin-tab-body"></div>
       `;
 
+      document.getElementById("adm-refresh-now").onclick = () => {
+        this.dirtyRounds = false;
+        this.render();
+      };
+
       document.querySelectorAll(".tab-btn").forEach((btn) => {
         btn.onclick = () => {
           this.activeTab = btn.dataset.tab;
+          this.dirtyRounds = false;
           this.render();
         };
       });
@@ -1261,14 +1568,19 @@
     renderLiveTab($el) {
       const L = this.ledger;
       const baseJoinUrl = window.location.href.split("?")[0] + "?room=" + encodeURIComponent(L.roomCode);
+      const doneSet = new Set(L.completedRounds || []);
 
       const roundButtons = L.roundOrder.map((rId) => {
         const set = L.roundSettings[rId];
         const isLive = L.phase === "round" && L.activeRoundId === rId;
+        const isDone = doneSet.has(rId);
         return `
           <div class="stat-box" style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; ${isLive ? "border:2px solid #111; background:#eff6ff;" : ""}">
             <div>
-              <div style="font-weight:800; font-size:0.92rem;">${escapeHtml(DATA[rId].title)} ${!set.enabled ? '<span class="pill pill-orange">SKIPPED</span>' : ""}</div>
+              <div style="font-weight:800; font-size:0.92rem;">
+                ${escapeHtml(DATA[rId].title)}
+                ${!set.enabled ? '<span class="pill pill-orange">SKIPPED</span>' : isDone ? '<span class="pill pill-green">DONE</span>' : ""}
+              </div>
               <div style="font-size:0.78rem; color:#525866;">
                 ${rId === "round1" ? `12 MCQs · ${set.minutes}m total · ${set.pointsPerQ} pts/Q · No negative` : ""}
                 ${rId === "round2" ? `${set.caseCount} Cases · ${set.minutes}m total · ${set.pointsPerQ} pts/Q · 1st wrong VOID, 2nd+ -50%` : ""}
@@ -1277,7 +1589,7 @@
               </div>
             </div>
             <button class="btn btn-sm ${isLive ? "btn-blue" : "btn-primary"}" data-start-round="${rId}" ${!set.enabled ? "disabled" : ""}>
-              ${isLive ? "Restart Round" : "Push & Start"}
+              ${isLive ? "Restart Round" : isDone ? "Re-Run" : "Push & Start"}
             </button>
           </div>
         `;
@@ -1311,7 +1623,7 @@
         <div class="grid-2">
           <div class="card">
             <h3 class="card-title">1. Launch &amp; Control Rounds</h3>
-            <p class="card-subtitle">Hitting "Push &amp; Start" sends the round to all connected phones &amp; caches it locally for smooth offline-resilient play.</p>
+            <p class="card-subtitle">Hitting "Push &amp; Start" sends questions (zero answers!) to all connected phones &amp; caches them locally.</p>
             <div style="display:flex; flex-direction:column; gap:10px; margin-top:12px;">
               ${roundButtons}
             </div>
@@ -1371,10 +1683,7 @@
         if (jumpQ) jumpQ.onchange = () => this.setR3Prompt(Number(jumpQ.value));
       }
 
-      document.getElementById("copy-join-link").onclick = () => {
-        navigator.clipboard.writeText(baseJoinUrl).then(() => showToast("Player Join Link copied!"));
-      };
-
+      document.getElementById("copy-join-link").onclick = () => copyTextToClipboard(baseJoinUrl, "Player Join Link copied!");
       document.getElementById("phase-lobby").onclick = () => this.setPhase("lobby");
       document.getElementById("phase-report").onclick = () => {
         if (confirm("Release final Cloud Arena Report Cards to all connected players?")) {
@@ -1446,6 +1755,7 @@
         const next = prompt("Enter new short Room Code (e.g. CLOUD31 or GNDU01):", L.roomCode);
         if (!next) return;
         L.roomCode = next.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 14) || "CLOUD31";
+        this.retryCount = 0;
         this.saveLedger();
         this.startPeerNode();
         this.render();
@@ -1652,11 +1962,11 @@
               <div class="grid-2">
                 <div class="field" style="margin-bottom:0;">
                   <label>General Total Time (minutes — e.g. 20 or 25)</label>
-                  <input type="number" id="cfg-r1-min" value="${s.minutes}" min="2" max="90" />
+                  <input type="number" class="round-cfg-input" id="cfg-r1-min" value="${s.minutes}" min="2" max="90" />
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label>Points per Question (12 MCQs · 0 negative)</label>
-                  <input type="number" id="cfg-r1-pts" value="${s.pointsPerQ}" min="1" max="100" />
+                  <input type="number" class="round-cfg-input" id="cfg-r1-pts" value="${s.pointsPerQ}" min="1" max="100" />
                 </div>
               </div>
             ` : ""}
@@ -1665,18 +1975,18 @@
               <div class="grid-3">
                 <div class="field" style="margin-bottom:0;">
                   <label>Number of Case Studies (6 or 8)</label>
-                  <select id="cfg-r2-count">
+                  <select class="round-cfg-input" id="cfg-r2-count">
                     <option value="6" ${Number(s.caseCount) === 6 ? "selected" : ""}>6 Cases</option>
                     <option value="8" ${Number(s.caseCount) === 8 ? "selected" : ""}>8 Cases (Full Set)</option>
                   </select>
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label>General Total Time (minutes)</label>
-                  <input type="number" id="cfg-r2-min" value="${s.minutes}" min="4" max="90" />
+                  <input type="number" class="round-cfg-input" id="cfg-r2-min" value="${s.minutes}" min="4" max="90" />
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label>Points per Case (2nd+ wrong cuts -50%)</label>
-                  <input type="number" id="cfg-r2-pts" value="${s.pointsPerQ}" min="2" max="100" />
+                  <input type="number" class="round-cfg-input" id="cfg-r2-pts" value="${s.pointsPerQ}" min="2" max="100" />
                 </div>
               </div>
             ` : ""}
@@ -1685,15 +1995,15 @@
               <div class="grid-3">
                 <div class="field" style="margin-bottom:0;">
                   <label>Dedicated Time per Prompt (minutes)</label>
-                  <input type="number" id="cfg-r3-min" value="${s.minutesPerQ}" min="1" max="20" />
+                  <input type="number" class="round-cfg-input" id="cfg-r3-min" value="${s.minutesPerQ}" min="1" max="20" />
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label>Max Points per Prompt</label>
-                  <input type="number" id="cfg-r3-pts" value="${s.pointsPerQ}" min="5" max="100" />
+                  <input type="number" class="round-cfg-input" id="cfg-r3-pts" value="${s.pointsPerQ}" min="5" max="100" />
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label>Best N of 5 Count</label>
-                  <input type="number" id="cfg-r3-best" value="${s.bestOf}" min="1" max="5" />
+                  <input type="number" class="round-cfg-input" id="cfg-r3-best" value="${s.bestOf}" min="1" max="5" />
                 </div>
               </div>
             ` : ""}
@@ -1702,31 +2012,31 @@
               <div class="grid-2" style="margin-bottom:10px;">
                 <div class="field" style="margin-bottom:0;">
                   <label>Dedicated Time per Role Track (minutes)</label>
-                  <input type="number" id="cfg-r4-min" value="${s.minutesPerTrack}" min="2" max="30" />
+                  <input type="number" class="round-cfg-input" id="cfg-r4-min" value="${s.minutesPerTrack}" min="2" max="30" />
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label>Max Team Points (Normalized for 3B/3C/4S)</label>
-                  <input type="number" id="cfg-r4-pts" value="${s.maxPoints}" min="20" max="300" />
+                  <input type="number" class="round-cfg-input" id="cfg-r4-pts" value="${s.maxPoints}" min="20" max="300" />
                 </div>
               </div>
               <div class="grid-3" style="padding-top:10px; border-top:1px dashed #cbd5e1;">
                 <div class="field" style="margin-bottom:0;">
                   <label>Elimination / Cutoff Gate</label>
-                  <select id="cfg-r4-elim">
+                  <select class="round-cfg-input" id="cfg-r4-elim">
                     <option value="off" ${!s.eliminationEnabled ? "selected" : ""}>OFF — Everyone Competes</option>
                     <option value="on" ${s.eliminationEnabled ? "selected" : ""}>ON — Low Scores Become Observers</option>
                   </select>
                 </div>
                 <div class="field" style="margin-bottom:0;">
                   <label>Cutoff Rule</label>
-                  <select id="cfg-r4-mode">
+                  <select class="round-cfg-input" id="cfg-r4-mode">
                     <option value="points" ${s.cutoffMode === "points" ? "selected" : ""}>Minimum Points Required</option>
                     <option value="topN" ${s.cutoffMode === "topN" ? "selected" : ""}>Top N Teams Only</option>
                   </select>
                 </div>
                 <div class="field" style="margin-bottom:0;">
-                  <label>${s.cutoffMode === "points" ? "Min Points Cutoff" : "Top N Count"}</label>
-                  <input type="number" id="cfg-r4-val" value="${s.cutoffMode === "points" ? s.minPoints : s.topN}" min="1" max="500" />
+                  <label id="cfg-r4-val-label">${s.cutoffMode === "points" ? "Min Points Cutoff" : "Top N Count"}</label>
+                  <input type="number" class="round-cfg-input" id="cfg-r4-val" value="${s.cutoffMode === "points" ? s.minPoints : s.topN}" min="1" max="500" />
                 </div>
               </div>
             ` : ""}
@@ -1739,7 +2049,7 @@
           <div class="card-header">
             <div>
               <h3 class="card-title">Full Control: Rounds, Timers, Points &amp; Cutoff</h3>
-              <p class="card-subtitle">Reorder rounds, skip any round to save time, change points/timers anytime before pushing.</p>
+              <p class="card-subtitle">Edits stay safely protected even if students join or click Ready. Click "Save All Settings" to push.</p>
             </div>
             <button class="btn btn-primary" id="save-round-cfg">Save All Settings</button>
           </div>
@@ -1747,10 +2057,22 @@
         </div>
       `;
 
+      document.querySelectorAll(".round-cfg-input").forEach((inp) => {
+        inp.addEventListener("input", () => { this.dirtyRounds = true; });
+        inp.addEventListener("change", () => {
+          this.dirtyRounds = true;
+          if (inp.id === "cfg-r4-mode") {
+            const lbl = document.getElementById("cfg-r4-val-label");
+            if (lbl) lbl.textContent = inp.value === "points" ? "Min Points Cutoff" : "Top N Count";
+          }
+        });
+      });
+
       document.querySelectorAll("[data-move-up]").forEach((b) => {
         b.onclick = () => {
           const i = Number(b.dataset.moveUp);
           [L.roundOrder[i - 1], L.roundOrder[i]] = [L.roundOrder[i], L.roundOrder[i - 1]];
+          this.dirtyRounds = false;
           this.saveLedger();
           this.render();
         };
@@ -1760,6 +2082,7 @@
         b.onclick = () => {
           const i = Number(b.dataset.moveDown);
           [L.roundOrder[i + 1], L.roundOrder[i]] = [L.roundOrder[i], L.roundOrder[i + 1]];
+          this.dirtyRounds = false;
           this.saveLedger();
           this.render();
         };
@@ -1769,6 +2092,7 @@
         b.onclick = () => {
           const rId = b.dataset.toggleRound;
           L.roundSettings[rId].enabled = !L.roundSettings[rId].enabled;
+          this.dirtyRounds = false;
           this.saveLedger();
           this.broadcastState();
           this.render();
@@ -1795,12 +2119,12 @@
         if (rs.round4.cutoffMode === "points") rs.round4.minPoints = cutVal;
         else rs.round4.topN = cutVal;
 
-        // Recompute R3 scores in case bestOf changed
         Object.values(L.teams).forEach((t) => {
           const r3 = this.computeR3Score(t);
           if (r3 !== null) t.scores.round3 = r3;
         });
 
+        this.dirtyRounds = false;
         this.saveLedger();
         this.broadcastState();
         showToast("Round settings & weights saved!");
@@ -2024,16 +2348,17 @@
    * ========================================================================== */
 
   const Player = {
-    session: null, // { roomCode, teamId, pin, teamName, memberName }
-    pendingReq: null, // { roomCode, teamName, size, members }
-    state: null, // Latest STATE_SYNC from Admin
-    roundCache: null, // Cached active round payload + in-progress answers (purged after submit!)
-    offlineCode: null, // Shown if submitted while disconnected
+    session: null,
+    pendingReq: null,
+    state: null,
+    roundCache: null,
+    offlineCode: null,
     peer: null,
     conn: null,
-    joinTab: "request", // request | login
-    r4ActiveTrackId: null,
-    r4TrackEndsAt: null,
+    connected: false,
+    reconnectHandle: null,
+    reconnectAttempts: 0,
+    joinTab: "request",
     tickHandle: null,
 
     init() {
@@ -2041,19 +2366,94 @@
       this.loadLocal();
       this.startTicker();
 
+      $reconnectBtn.textContent = "Reconnect";
+      $reconnectBtn.onclick = () => this.manualReconnect();
+
+      // Auto-reconnect when returning from screen lock / WhatsApp or regaining mobile data!
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && (this.session || this.pendingReq)) {
+          if (!this.conn || !this.conn.open) {
+            this.manualReconnect(true);
+          }
+        }
+      });
+      window.addEventListener("online", () => {
+        if ((this.session || this.pendingReq) && (!this.conn || !this.conn.open)) {
+          this.manualReconnect(true);
+        }
+      });
+
       if (this.session && this.session.roomCode && this.session.teamId) {
-        this.connectToHost(this.session.roomCode, () => {
-          this.send({
-            type: "LOGIN_TEAM",
-            teamId: this.session.teamId,
-            pin: this.session.pin,
-            memberName: this.session.memberName
-          });
-        });
+        this.connectToHost(this.session.roomCode, () => this.sendLoginPayload());
       } else {
         setConnStatus("warn", "Not Joined");
       }
       this.render();
+    },
+
+    sendLoginPayload() {
+      if (!this.session) return;
+      this.send({
+        type: "LOGIN_TEAM",
+        teamId: this.session.teamId,
+        pin: this.session.pin,
+        memberName: this.session.memberName
+      });
+    },
+
+    manualReconnect(silent = false) {
+      if (this.reconnectHandle) {
+        clearTimeout(this.reconnectHandle);
+        this.reconnectHandle = null;
+      }
+      this.reconnectAttempts = 0;
+      if (this.session && this.session.roomCode) {
+        if (!silent) showToast("Reconnecting to Room " + this.session.roomCode + "...");
+        this.connectToHost(this.session.roomCode, () => this.sendLoginPayload());
+      } else if (this.pendingReq && this.pendingReq.roomCode) {
+        if (!silent) showToast("Reconnecting request...");
+        this.connectToHost(this.pendingReq.roomCode, () => {
+          this.send({
+            type: "REQ_REGISTER",
+            teamName: this.pendingReq.teamName,
+            size: this.pendingReq.size,
+            members: this.pendingReq.members
+          });
+        });
+      }
+    },
+
+    scheduleReconnect() {
+      if (!this.session && !this.pendingReq) return;
+      if (this.reconnectHandle) return;
+      this.reconnectAttempts++;
+      const delaySec = Math.min(10, 2 * this.reconnectAttempts);
+      setConnStatus("offline", `Offline (Cached) · retry ${delaySec}s`);
+      this.updateReconnectUI();
+      this.reconnectHandle = setTimeout(() => {
+        this.reconnectHandle = null;
+        if (!this.conn || !this.conn.open) {
+          if (this.session) {
+            this.connectToHost(this.session.roomCode, () => this.sendLoginPayload());
+          } else if (this.pendingReq) {
+            this.connectToHost(this.pendingReq.roomCode, () => {
+              this.send({
+                type: "REQ_REGISTER",
+                teamName: this.pendingReq.teamName,
+                size: this.pendingReq.size,
+                members: this.pendingReq.members
+              });
+            });
+          }
+        }
+      }, delaySec * 1000);
+    },
+
+    updateReconnectUI() {
+      const hasTarget = !!(this.session || this.pendingReq);
+      $reconnectBtn.classList.toggle("hidden", !hasTarget || this.connected);
+      const banner = document.getElementById("pl-disconnect-banner");
+      if (banner) banner.classList.toggle("hidden", this.connected || !hasTarget);
     },
 
     loadLocal() {
@@ -2081,23 +2481,25 @@
 
     purgeRawQuestionsCache() {
       this.roundCache = null;
-      this.r4ActiveTrackId = null;
-      this.r4TrackEndsAt = null;
       localStorage.removeItem(PLAYER_CACHE_KEY);
     },
 
     fullSignOutAndWipe() {
+      closeModal();
+      if (this.reconnectHandle) { clearTimeout(this.reconnectHandle); this.reconnectHandle = null; }
       this.purgeRawQuestionsCache();
       this.session = null;
       this.pendingReq = null;
       this.state = null;
       this.offlineCode = null;
+      this.connected = false;
       localStorage.removeItem(PLAYER_STORAGE_KEY);
       localStorage.removeItem(PLAYER_CACHE_KEY);
       if (this.peer) { try { this.peer.destroy(); } catch (e) {} this.peer = null; }
       this.conn = null;
       $identityPill.classList.add("hidden");
       $glossaryBtn.classList.add("hidden");
+      $reconnectBtn.classList.add("hidden");
       setConnStatus("warn", "Signed Out");
       showToast("Signed out & device cache cleared!");
       this.render();
@@ -2107,47 +2509,93 @@
       const cleanRoom = String(roomCode || "").trim().toUpperCase();
       if (!cleanRoom) return;
       if (typeof window.Peer === "undefined") {
+        this.connected = false;
         setConnStatus("offline", "Offline Mode");
+        this.updateReconnectUI();
         return;
       }
-      if (this.peer) { try { this.peer.destroy(); } catch (e) {} }
+      if (this.peer) { try { this.peer.destroy(); } catch (e) {} this.peer = null; }
+      this.conn = null;
+      this.connected = false;
       setConnStatus("warn", "Connecting...");
-      this.peer = new window.Peer(undefined, CFG.PEER_CONFIG || {});
+      this.updateReconnectUI();
 
-      this.peer.on("open", () => {
+      const peer = new window.Peer(undefined, CFG.PEER_CONFIG || {});
+      this.peer = peer;
+
+      peer.on("open", () => {
         const hostId = "cloud-arena-host-" + cleanRoom;
-        const conn = this.peer.connect(hostId, { reliable: true });
+        const conn = peer.connect(hostId, { reliable: true });
         this.conn = conn;
 
+        // Guard against hanging forever on strict CGNAT (12s handshake timeout)
+        const handshakeGuard = setTimeout(() => {
+          if (!conn.open && this.conn === conn) {
+            setConnStatus("offline", "NAT Timeout — retrying...");
+            this.scheduleReconnect();
+          }
+        }, 12000);
+
         conn.on("open", () => {
+          clearTimeout(handshakeGuard);
+          this.connected = true;
+          this.reconnectAttempts = 0;
+          if (this.reconnectHandle) { clearTimeout(this.reconnectHandle); this.reconnectHandle = null; }
           setConnStatus("online", "Connected · " + cleanRoom);
+          this.updateReconnectUI();
           if (onOpenCb) onOpenCb();
         });
 
         conn.on("data", (msg) => this.handleHostMessage(msg));
 
         conn.on("close", () => {
-          setConnStatus("offline", "Disconnected (Cached)");
+          clearTimeout(handshakeGuard);
+          this.connected = false;
+          this.scheduleReconnect();
         });
 
         conn.on("error", () => {
-          setConnStatus("offline", "Room Offline");
+          clearTimeout(handshakeGuard);
+          this.connected = false;
+          this.scheduleReconnect();
         });
       });
 
-      this.peer.on("error", (err) => {
+      peer.on("disconnected", () => {
+        this.connected = false;
+        this.scheduleReconnect();
+      });
+
+      peer.on("error", (err) => {
         console.warn("Player PeerJS err:", err);
-        setConnStatus("offline", "Could not reach Room");
-        showToast("Could not connect to Room " + cleanRoom + ". Check Room Code & internet.");
+        this.connected = false;
+        this.scheduleReconnect();
       });
     },
 
     send(msg) {
       if (this.conn && this.conn.open) {
-        this.conn.send(msg);
-        return true;
+        try {
+          this.conn.send(msg);
+          return true;
+        } catch (e) {}
       }
       return false;
+    },
+
+    /* ---------- In-Place Status/Timer Sync During Active Rounds (No Keyboard/Scroll Loss!) ---------- */
+    syncActiveRoundUIInPlace() {
+      const rem = this.state && this.state.timer ? this.state.timer.remainingSec : 0;
+      const el = document.getElementById("player-clock");
+      if (el) {
+        el.textContent = formatTime(rem);
+        el.classList.toggle("urgent", rem <= 60 && this.state.timer.running);
+      }
+      const pauseEl = document.getElementById("player-pause-pill");
+      if (pauseEl && this.state && this.state.timer) {
+        pauseEl.classList.toggle("hidden", !this.state.timer.paused);
+      }
+      this.updateReconnectUI();
     },
 
     handleHostMessage(msg) {
@@ -2177,8 +2625,11 @@
           memberName: msg.memberName || (this.session && this.session.memberName) || "Leader"
         };
         this.saveSession();
-        showToast(`Logged in as ${msg.teamId}!`);
-        this.render();
+        // Do NOT wipe active roundCache on silent reconnect!
+        if (!this.state) {
+          showToast(`Logged in as ${msg.teamId}!`);
+          this.render();
+        }
         return;
       }
 
@@ -2190,30 +2641,46 @@
         return;
       }
 
+      if (msg.type === "R2_CASE_RESULT") {
+        if (this.roundCache && this.roundCache.roundId === "round2") {
+          this.roundCache.r2Decisions[msg.caseId] = {
+            skipped: !!msg.skipped,
+            selectedIndex: msg.selectedIndex,
+            outcome: msg.outcome,
+            takeaway: msg.takeaway
+          };
+          this.saveRoundCache();
+          this.updateR2CaseInPlace(msg.caseId);
+        }
+        return;
+      }
+
       if (msg.type === "TRACK_CLAIM_ERR") {
-        showToast(msg.message || "Role already taken.");
+        showToast(msg.message || "Role unavailable.");
         return;
       }
 
       if (msg.type === "TRACK_CLAIM_OK") {
-        this.r4ActiveTrackId = msg.trackId;
-        const mins = (this.roundCache && this.roundCache.payload && this.roundCache.payload.minutesPerTrack) || 8;
-        this.r4TrackEndsAt = Date.now() + mins * 60 * 1000;
-        if (this.roundCache) {
+        if (this.roundCache && this.roundCache.roundId === "round4") {
+          const isSame = this.roundCache.r4ActiveTrackId === msg.trackId && this.roundCache.r4TrackEndsAt;
           this.roundCache.r4ActiveTrackId = msg.trackId;
-          this.roundCache.r4TrackEndsAt = this.r4TrackEndsAt;
+          if (!isSame) {
+            const mins = (this.roundCache.payload && this.roundCache.payload.minutesPerTrack) || 8;
+            this.roundCache.r4TrackEndsAt = Date.now() + mins * 60 * 1000;
+          }
           this.saveRoundCache();
+          this.render();
         }
-        this.render();
         return;
       }
 
       if (msg.type === "SUBMISSION_ACK") {
+        closeModal();
         if (msg.purgeCache) {
           this.purgeRawQuestionsCache();
         }
         this.offlineCode = null;
-        showToast("Submitted & raw questions cleared from device cache!");
+        showToast(msg.duplicate ? "Already recorded on Host!" : "Submitted & raw questions cleared from device cache!");
         this.render();
         return;
       }
@@ -2224,43 +2691,90 @@
       }
 
       if (msg.type === "STATE_SYNC") {
+        const prevPhase = this.state ? this.state.phase : null;
+        const prevCacheKey = this.roundCache ? this.roundCache.cacheKey : null;
         this.state = msg;
+
         if (this.session && msg.team) {
           this.session.teamName = msg.team.teamName;
           this.saveSession();
         }
 
-        // Cache pushed round locally so it runs smoothly even if Wi-Fi flickers
         if (msg.phase === "round" && msg.roundPayload) {
           const p = msg.roundPayload;
           const cacheKey = p.roundId === "round3" ? `${p.roundId}_p${p.promptIndex}` : p.roundId;
-          const alreadyDone =
-            (p.roundId === "round1" && msg.team.submittedR1) ||
-            (p.roundId === "round2" && msg.team.submittedR2) ||
-            (p.roundId === "round3" && msg.team.submittedR3Prompts.includes(p.question.id));
+
+          // Determine if THIS player/team already finished this round
+          let alreadyDone = false;
+          if (p.roundId === "round1" && msg.team.submittedR1) alreadyDone = true;
+          if (p.roundId === "round2" && msg.team.submittedR2) alreadyDone = true;
+          if (p.roundId === "round3" && msg.team.submittedR3Prompts.includes(p.question.id)) alreadyDone = true;
+          if (p.roundId === "round4") {
+            // In Round 4, a teammate is done ONLY if THEY completed their own claimed track!
+            const myNorm = normalizeName(this.session && this.session.memberName);
+            const myClaimedEntry = Object.entries(msg.team.r4Claims || {}).find(([, owner]) => normalizeName(owner) === myNorm);
+            if (myClaimedEntry && msg.team.r4CompletedTracks.includes(myClaimedEntry[0])) {
+              alreadyDone = true;
+            }
+          }
 
           if (alreadyDone) {
+            closeModal();
             this.purgeRawQuestionsCache();
-          } else if (!this.roundCache || this.roundCache.cacheKey !== cacheKey) {
+            this.render();
+            return;
+          }
+
+          const sameRoundAndPrompt = this.roundCache && this.roundCache.cacheKey === cacheKey;
+          if (!sameRoundAndPrompt) {
+            closeModal();
             this.roundCache = {
               cacheKey,
               roundId: p.roundId,
               payload: p,
               answers: {},
-              r2Decisions: {},
-              r2Mistakes: 0,
-              r2ActiveIdx: 0,
+              r2Decisions: Object.assign({}, msg.team.r2LiveDecisions || {}),
               r3Text: "",
               r4ActiveTrackId: null,
               r4TrackEndsAt: null
             };
             this.saveRoundCache();
+            this.render();
+            return;
           }
-        } else if (msg.phase !== "round") {
-          this.purgeRawQuestionsCache();
-        }
 
-        this.render();
+          // Same active round & prompt!
+          // Merge any verified R2 live decisions & flush offline-pending locks on reconnect
+          if (p.roundId === "round2") {
+            if (msg.team.r2LiveDecisions) {
+              Object.assign(this.roundCache.r2Decisions, msg.team.r2LiveDecisions);
+              this.saveRoundCache();
+            }
+            Object.entries(this.roundCache.r2Decisions || {}).forEach(([cid, dec]) => {
+              if (dec && dec.outcome === "pending") {
+                this.send({ type: "LOCK_R2_CASE", caseId: cid, selectedIndex: dec.selectedIndex, skipped: !!dec.skipped });
+              }
+            });
+          }
+
+          // Preserve active inputs/keyboard/scroll/open modals!
+          const r3Active = p.roundId === "round3" && !!document.getElementById("r3-answer-input");
+          const r1Active = p.roundId === "round1" && !!document.getElementById("r1-workspace");
+          const r2Active = p.roundId === "round2" && !!document.getElementById("r2-workspace");
+          const r4WorkspaceActive = p.roundId === "round4" && !!document.getElementById("r4-workspace-active");
+
+          if (prevPhase === "round" && prevCacheKey === cacheKey && (r1Active || r2Active || r3Active || r4WorkspaceActive)) {
+            this.syncActiveRoundUIInPlace();
+            return;
+          }
+
+          this.render();
+          return;
+        } else if (msg.phase !== "round") {
+          closeModal();
+          this.purgeRawQuestionsCache();
+          this.render();
+        }
       }
     },
 
@@ -2269,7 +2783,6 @@
       this.tickHandle = setInterval(() => {
         if (!this.state) return;
 
-        // Round timer countdown
         if (this.state.phase === "round" && this.state.timer) {
           const t = this.state.timer;
           let rem = t.remainingSec || 0;
@@ -2282,7 +2795,6 @@
             el.classList.toggle("urgent", rem <= 60 && t.running);
           }
           if (rem <= 0 && t.running && !t.paused && this.roundCache) {
-            // Auto-submit active round cleanly on timeout
             t.running = false;
             if (this.roundCache.roundId === "round1") this.submitRound1(true);
             else if (this.roundCache.roundId === "round2") this.submitRound2(true);
@@ -2290,7 +2802,6 @@
           }
         }
 
-        // Round 4 dedicated track timer
         if (this.roundCache && this.roundCache.roundId === "round4" && this.roundCache.r4ActiveTrackId && this.roundCache.r4TrackEndsAt) {
           const rem4 = Math.max(0, Math.ceil((this.roundCache.r4TrackEndsAt - Date.now()) / 1000));
           const el4 = document.getElementById("r4-track-clock");
@@ -2304,7 +2815,6 @@
           }
         }
 
-        // Break countdown
         if (this.state.phase === "break" && this.state.breakEndsAt) {
           const bRem = Math.max(0, Math.ceil((this.state.breakEndsAt - Date.now()) / 1000));
           const bel = document.getElementById("player-break-clock");
@@ -2313,10 +2823,11 @@
       }, 500);
     },
 
-    /* ---------- Round Submitters (with Offline Score-Code Safety Net) ---------- */
+    /* ---------- Round Submitters (Always closeModal() first!) ---------- */
     submitRound1(isAuto = false) {
       if (!this.roundCache) return;
       if (!isAuto && !confirm("Submit Round 1 answers now? You cannot edit after submitting.")) return;
+      closeModal();
       const payload = {
         type: "SUBMIT_R1",
         roundId: "round1",
@@ -2335,6 +2846,7 @@
     submitRound2(isAuto = false) {
       if (!this.roundCache) return;
       if (!isAuto && !confirm("Finish & Submit Round 2? Any unlocked cases will count as skipped (0 pts).")) return;
+      closeModal(); // CRITICAL FIX: prevents crash if confirmation modal was open on 00:00 timeout!
       const payload = {
         type: "SUBMIT_R2",
         roundId: "round2",
@@ -2355,6 +2867,7 @@
       const q = this.roundCache.payload.question;
       const text = (this.roundCache.r3Text || "").trim();
       if (!isAuto && !confirm("Lock and submit your answer for this prompt?")) return;
+      closeModal();
       const payload = {
         type: "SUBMIT_R3_Q",
         roundId: "round3",
@@ -2374,6 +2887,7 @@
     submitRound4Track(isAuto = false) {
       if (!this.roundCache || !this.roundCache.r4ActiveTrackId) return;
       if (!isAuto && !confirm("Lock & Submit your role track? Raw questions will clear immediately.")) return;
+      closeModal();
       const payload = {
         type: "SUBMIT_R4_TRACK",
         roundId: "round4",
@@ -2391,52 +2905,53 @@
       this.render();
     },
 
+    disconnectBannerHtml() {
+      const show = !this.connected && !!(this.session || this.pendingReq);
+      return `
+        <div class="conn-banner ${show ? "" : "hidden"}" id="pl-disconnect-banner">
+          <span>Connection dropped — your progress is safely cached on this phone.</span>
+          <button class="btn btn-sm btn-danger" id="pl-banner-reconnect" type="button">Reconnect Now</button>
+        </div>
+      `;
+    },
+
+    bindDisconnectBanner() {
+      const btn = document.getElementById("pl-banner-reconnect");
+      if (btn) btn.onclick = () => this.manualReconnect(false);
+    },
+
     /* ---------- Render Player UI ---------- */
     render() {
-      // Update topbar identity & glossary availability
       if (this.session) {
         $identityPill.textContent = `${this.session.teamId} · ${this.session.teamName}`;
         $identityPill.classList.remove("hidden");
       } else {
         $identityPill.classList.add("hidden");
       }
+      this.updateReconnectUI();
 
-      // Glossary is unlocked when NOT inside an active timed round!
       const inActiveRound = this.state && this.state.phase === "round" && this.roundCache;
       $glossaryBtn.classList.toggle("hidden", !!inActiveRound);
 
-      if (this.pendingReq) {
-        this.renderPendingApproval();
-        return;
-      }
-
-      if (!this.session) {
-        this.renderJoinScreen();
-        return;
-      }
-
-      if (this.offlineCode) {
-        this.renderOfflineFallback();
-        return;
-      }
+      if (this.pendingReq) return this.renderPendingApproval();
+      if (!this.session) return this.renderJoinScreen();
+      if (this.offlineCode) return this.renderOfflineFallback();
 
       if (!this.state) {
         $app.innerHTML = `
+          ${this.disconnectBannerHtml()}
           <div class="card card-strong" style="text-align:center; padding:32px 20px;">
             <span class="event-badge">Connecting to Arena</span>
             <h2 class="card-title">Syncing ${escapeHtml(this.session.teamName)} (${escapeHtml(this.session.teamId)})...</h2>
-            <p class="card-subtitle">Connecting to Room <strong class="mono">${escapeHtml(this.session.roomCode)}</strong>. Keep this tab open.</p>
+            <p class="card-subtitle">Connecting to Room <strong class="mono">${escapeHtml(this.session.roomCode)}</strong>. Auto-retrying in background...</p>
             <div class="btn-row" style="justify-content:center; margin-top:16px;">
-              <button class="btn btn-primary" id="pl-retry-conn">Retry Connection</button>
+              <button class="btn btn-primary" id="pl-retry-conn">Reconnect Now</button>
               <button class="btn" id="pl-signout-now">Sign Out</button>
             </div>
           </div>
         `;
-        document.getElementById("pl-retry-conn").onclick = () => {
-          this.connectToHost(this.session.roomCode, () => {
-            this.send({ type: "LOGIN_TEAM", teamId: this.session.teamId, pin: this.session.pin, memberName: this.session.memberName });
-          });
-        };
+        this.bindDisconnectBanner();
+        document.getElementById("pl-retry-conn").onclick = () => this.manualReconnect(false);
         document.getElementById("pl-signout-now").onclick = () => this.fullSignOutAndWipe();
         return;
       }
@@ -2552,19 +3067,24 @@
           const pin = document.getElementById("lg-pin").value.trim();
           const memberName = document.getElementById("lg-member").value.trim();
           this.session = { roomCode, teamId, pin, teamName: teamId, memberName };
-          this.connectToHost(roomCode, () => {
-            this.send({ type: "LOGIN_TEAM", teamId, pin, memberName });
-          });
+          this.connectToHost(roomCode, () => this.sendLoginPayload());
+          this.render();
         };
       }
 
       const soloBtn = document.getElementById("btn-solo-mode");
       if (soloBtn && CFG.ALLOW_SOLO_PRACTICE) {
-        soloBtn.onclick = () => this.renderSoloPractice();
+        soloBtn.onclick = () => this.startSoloPractice();
       }
     },
 
-    renderSoloPractice() {
+    async startSoloPractice() {
+      try {
+        await ensureQuestionsLoaded();
+      } catch (err) {
+        showToast("Could not load practice bank.");
+        return;
+      }
       const qs = DATA.round1.questions;
       const ans = {};
       const renderSolo = (submitted) => {
@@ -2579,7 +3099,7 @@
                 <span class="pill">${escapeHtml(q.topic)}</span>
               </div>
               <div style="font-weight:700; margin-bottom:8px;">${escapeHtml(q.question)}</div>
-              <div class="option-list">
+              <div class="option-list" data-solo-list="${q.id}">
                 ${q.options.map((opt, oi) => {
                   let cls = "";
                   if (submitted) {
@@ -2617,7 +3137,12 @@
         document.getElementById("solo-back").onclick = () => this.render();
         if (!submitted) {
           document.querySelectorAll("[data-sq]").forEach((b) => {
-            b.onclick = () => { ans[b.dataset.sq] = Number(b.dataset.so); renderSolo(false); };
+            b.onclick = () => {
+              ans[b.dataset.sq] = Number(b.dataset.so);
+              const list = b.closest(".option-list");
+              if (list) list.querySelectorAll(".option-btn").forEach((o) => o.classList.remove("selected"));
+              b.classList.add("selected");
+            };
           });
           document.getElementById("solo-submit").onclick = () => renderSolo(true);
         }
@@ -2627,15 +3152,19 @@
 
     renderPendingApproval() {
       $app.innerHTML = `
+        ${this.disconnectBannerHtml()}
         <div class="card card-strong" style="max-width:480px; margin:28px auto; text-align:center;">
           <span class="pill pill-orange" style="margin-bottom:10px;">Pending Host Approval</span>
           <h2 class="card-title">${escapeHtml(this.pendingReq.teamName)}</h2>
           <p class="card-subtitle">Your request has been sent to the Host on Room <strong class="mono">${escapeHtml(this.pendingReq.roomCode)}</strong>. You'll enter automatically the instant Host clicks Approve!</p>
           <div class="btn-row" style="justify-content:center; margin-top:16px;">
+            <button class="btn btn-sm btn-primary" id="req-retry">Reconnect / Resend</button>
             <button class="btn btn-sm" id="cancel-req">Cancel &amp; Go Back</button>
           </div>
         </div>
       `;
+      this.bindDisconnectBanner();
+      document.getElementById("req-retry").onclick = () => this.manualReconnect(false);
       document.getElementById("cancel-req").onclick = () => {
         this.pendingReq = null;
         this.render();
@@ -2647,17 +3176,15 @@
         <div class="card card-strong" style="max-width:560px; margin:16px auto;">
           <span class="pill pill-orange" style="margin-bottom:10px;">Offline Safety Backup</span>
           <h2 class="card-title">Your Answers Are Saved!</h2>
-          <p class="card-subtitle">Wi-Fi hiccuped while submitting, so we generated a backup Score Sync Code. Copy or show this to the Host to sync your exact score in 2 seconds:</p>
-          <textarea readonly class="mono" style="margin:12px 0; font-size:0.76rem; min-height:86px;">${escapeHtml(this.offlineCode)}</textarea>
+          <p class="card-subtitle">Mobile signal dropped while submitting, so we generated a backup Score Sync Code. Copy or show this to the Host to sync your exact score in 2 seconds:</p>
+          <textarea readonly id="off-code-box" class="mono" style="margin:12px 0; font-size:0.76rem; min-height:86px;">${escapeHtml(this.offlineCode)}</textarea>
           <div class="btn-row">
             <button class="btn btn-primary" id="copy-off-code">Copy Sync Code</button>
             <button class="btn" id="done-off-code">Host Imported It → Back to Lobby</button>
           </div>
         </div>
       `;
-      document.getElementById("copy-off-code").onclick = () => {
-        navigator.clipboard.writeText(this.offlineCode).then(() => showToast("Backup Sync Code copied!"));
-      };
+      document.getElementById("copy-off-code").onclick = () => copyTextToClipboard(this.offlineCode, "Backup Sync Code copied!");
       document.getElementById("done-off-code").onclick = () => {
         this.offlineCode = null;
         this.render();
@@ -2696,6 +3223,7 @@
       const brief = this.state.nextBrief;
 
       $app.innerHTML = `
+        ${this.disconnectBannerHtml()}
         <div class="card card-strong">
           <div class="card-header">
             <div>
@@ -2718,7 +3246,7 @@
 
         ${brief ? `
           <div class="card">
-            <span class="pill pill-blue" style="margin-bottom:8px;">Upcoming / Active Rules</span>
+            <span class="pill pill-blue" style="margin-bottom:8px;">${brief.roundId === "done" ? "Session Status" : "Up Next"}</span>
             <h3 class="card-title">${escapeHtml(brief.title)}</h3>
             <p class="card-subtitle">${escapeHtml(brief.description)}</p>
             <div class="alert alert-info" style="margin-top:10px;"><strong>Format:</strong> ${escapeHtml(brief.timing)}</div>
@@ -2734,15 +3262,20 @@
           <span style="font-size:0.82rem; color:#525866;">New to AWS or Cloud terms? Check the <strong>Cloud Glossary</strong> while waiting!</span>
           <div class="btn-row">
             <button class="btn btn-sm btn-blue" id="lob-glossary">Open Cloud Glossary</button>
+            <button class="btn btn-sm" id="lob-reconnect">Reconnect</button>
             <button class="btn btn-sm" id="lob-signout">Sign Out &amp; Clear Cache</button>
           </div>
         </div>
       `;
 
+      this.bindDisconnectBanner();
       document.getElementById("pl-ready-btn").onclick = () => {
-        this.send({ type: "SET_READY", ready: !t.ready });
+        if (!this.send({ type: "SET_READY", ready: !t.ready })) {
+          showToast("Offline — tap Reconnect first.");
+        }
       };
       document.getElementById("lob-glossary").onclick = openGlossaryModal;
+      document.getElementById("lob-reconnect").onclick = () => this.manualReconnect(false);
       document.getElementById("lob-signout").onclick = () => {
         if (confirm("Sign out and clear local cache on this device?")) this.fullSignOutAndWipe();
       };
@@ -2751,6 +3284,7 @@
     renderBreakScreen() {
       const rem = this.state.breakEndsAt ? Math.max(0, Math.ceil((this.state.breakEndsAt - Date.now()) / 1000)) : 0;
       $app.innerHTML = `
+        ${this.disconnectBannerHtml()}
         <div class="card card-strong" style="text-align:center; padding:32px 20px;">
           <span class="pill pill-orange" style="margin-bottom:10px;">Break Time</span>
           <h2 class="card-title">Take a Quick Breather!</h2>
@@ -2762,11 +3296,13 @@
         </div>
         ${this.renderLeaderboardBlock()}
       `;
+      this.bindDisconnectBanner();
       document.getElementById("brk-glossary").onclick = openGlossaryModal;
     },
 
     renderDebriefScreen() {
       $app.innerHTML = `
+        ${this.disconnectBannerHtml()}
         <div class="card card-strong">
           <span class="pill pill-purple" style="margin-bottom:8px;">Learning Debrief</span>
           <h2 class="card-title">${escapeHtml(this.state.debriefTitle)}</h2>
@@ -2777,11 +3313,13 @@
         </div>
         ${this.renderLeaderboardBlock()}
       `;
+      this.bindDisconnectBanner();
       document.getElementById("db-glossary").onclick = openGlossaryModal;
     },
 
     renderRoundSubmittedWait() {
       $app.innerHTML = `
+        ${this.disconnectBannerHtml()}
         <div class="card card-strong" style="text-align:center; padding:30px 20px;">
           <span class="pill pill-green" style="margin-bottom:10px;">✓ Locked In &amp; Cache Cleared</span>
           <h2 class="card-title">Submission Recorded!</h2>
@@ -2792,10 +3330,11 @@
         </div>
         ${this.renderLeaderboardBlock()}
       `;
+      this.bindDisconnectBanner();
       document.getElementById("wait-glossary").onclick = openGlossaryModal;
     },
 
-    /* ---------- ROUND 1: 12 MCQs · General Timer · Zero Negative ---------- */
+    /* ---------- ROUND 1: In-Place Option Toggle (Zero Scroll Jump!) ---------- */
     renderRound1() {
       const p = this.roundCache.payload;
       const ans = this.roundCache.answers || {};
@@ -2821,88 +3360,131 @@
       `).join("");
 
       $app.innerHTML = `
-        <div class="timer-banner">
-          <div>
-            <div style="font-weight:900; font-size:1rem;">${escapeHtml(p.title)}</div>
-            <div style="font-size:0.78rem; color:#525866;">Zero Negative Marking · Answered <strong>${answeredCount}/${p.questions.length}</strong></div>
+        <div id="r1-workspace">
+          ${this.disconnectBannerHtml()}
+          <div class="timer-banner">
+            <div>
+              <div style="font-weight:900; font-size:1rem;">${escapeHtml(p.title)} <span class="pill pill-orange ${this.state.timer.paused ? "" : "hidden"}" id="player-pause-pill">PAUSED</span></div>
+              <div style="font-size:0.78rem; color:#525866;">Zero Negative Marking · Answered <strong id="r1-answered-top">${answeredCount}/${p.questions.length}</strong></div>
+            </div>
+            <span class="timer-clock mono" id="player-clock">${formatTime(rem)}</span>
           </div>
-          <span class="timer-clock mono" id="player-clock">${formatTime(rem)}</span>
-        </div>
 
-        ${qHtml}
+          ${qHtml}
 
-        <div class="card card-strong" style="text-align:center;">
-          <p class="card-subtitle" style="margin-bottom:12px;">Answered <strong>${answeredCount} of ${p.questions.length}</strong>. No negative marking — try every question!</p>
-          <button class="btn btn-primary btn-block" id="submit-r1-btn">Submit Round 1 Answers</button>
+          <div class="card card-strong" style="text-align:center;">
+            <p class="card-subtitle" style="margin-bottom:12px;">Answered <strong id="r1-answered-bottom">${answeredCount} of ${p.questions.length}</strong>. No negative marking — try every question!</p>
+            <button class="btn btn-primary btn-block" id="submit-r1-btn">Submit Round 1 Answers</button>
+          </div>
         </div>
       `;
 
+      this.bindDisconnectBanner();
       document.querySelectorAll("[data-r1-q]").forEach((btn) => {
         btn.onclick = () => {
+          if (!this.roundCache) return;
           this.roundCache.answers[btn.dataset.r1Q] = Number(btn.dataset.r1Opt);
           this.saveRoundCache();
-          this.renderRound1();
+          // In-place toggle (no innerHTML rewrite!)
+          const list = btn.closest(".option-list");
+          if (list) list.querySelectorAll(".option-btn").forEach((b) => b.classList.remove("selected"));
+          btn.classList.add("selected");
+          const c = Object.keys(this.roundCache.answers).length;
+          const topEl = document.getElementById("r1-answered-top");
+          const botEl = document.getElementById("r1-answered-bottom");
+          if (topEl) topEl.textContent = `${c}/${p.questions.length}`;
+          if (botEl) botEl.textContent = `${c} of ${p.questions.length}`;
         };
       });
 
       document.getElementById("submit-r1-btn").onclick = () => this.submitRound1(false);
     },
 
-    /* ---------- ROUND 2: 6 or 8 Cases · General Timer · Confirm · 1st Void, 2nd+ -50% ---------- */
-    renderRound2() {
+    /* ---------- ROUND 2: Zero Answer Leak · In-Place Selection · Safe Modal ---------- */
+    computeR2LocalTally() {
       const p = this.roundCache.payload;
       const decs = this.roundCache.r2Decisions || {};
       const pts = Number(p.pointsPerQ) || 20;
       const halfCut = Math.round(pts / 2);
-      const rem = this.state.timer ? this.state.timer.remainingSec : 0;
-
-      // Compute live shield & local tally
       let mistakes = 0, lockedCount = 0, liveScore = 0;
       p.questions.forEach((c) => {
         const d = decs[c.id];
         if (!d) return;
         lockedCount++;
         if (d.skipped) return;
-        if (Number(d.selectedIndex) === c.correctIndex) {
-          liveScore += pts;
-        } else {
-          mistakes++;
-          if (mistakes >= 2) liveScore -= halfCut;
-        }
+        if (d.outcome === "correct") liveScore += pts;
+        else if (d.outcome === "void") mistakes++;
+        else if (d.outcome === "penalty") { mistakes++; liveScore -= halfCut; }
       });
+      return { mistakes, lockedCount, liveScore, pts, halfCut };
+    },
 
-      const shieldHtml = mistakes === 0
-        ? `<span class="pill pill-green">🛡️ 1st Mistake VOID Shield: ACTIVE</span>`
-        : `<span class="pill pill-red">⚠️ Shield Used (${mistakes} mistake${mistakes > 1 ? "s" : ""}) · Next Wrong = -${halfCut} pts</span>`;
+    r2LockedCardHtml(c, d, pts, halfCut) {
+      let badge = `<span class="pill">Skipped · 0 pts</span>`;
+      if (!d.skipped) {
+        if (d.outcome === "correct") badge = `<span class="pill pill-green">✓ Correct · +${pts} pts</span>`;
+        else if (d.outcome === "void") badge = `<span class="pill pill-orange">🛡️ Wrong — 1st Mistake VOID (0 cut)</span>`;
+        else if (d.outcome === "penalty") badge = `<span class="pill pill-red">✗ Wrong — Half Marks Cut (-${halfCut} pts)</span>`;
+        else badge = `<span class="pill pill-blue">🔒 Locked (Will grade on sync)</span>`;
+      }
+      return `
+        <div class="q-meta">
+          <strong>${escapeHtml(c.title)}</strong>
+          ${badge}
+        </div>
+        ${d.takeaway ? `<div class="alert alert-info" style="margin-bottom:0;"><strong>Cloud Takeaway:</strong> ${escapeHtml(d.takeaway)}</div>` : `<div class="alert" style="margin-bottom:0;">Answer locked in device cache.</div>`}
+      `;
+    },
+
+    updateR2CaseInPlace(caseId) {
+      if (!this.roundCache || this.roundCache.roundId !== "round2") return;
+      const p = this.roundCache.payload;
+      const c = p.questions.find((x) => x.id === caseId);
+      const d = this.roundCache.r2Decisions[caseId];
+      const tally = this.computeR2LocalTally();
+
+      const cardEl = document.getElementById(`r2-card-${caseId}`);
+      if (cardEl && c && d) {
+        cardEl.classList.add("locked");
+        cardEl.innerHTML = this.r2LockedCardHtml(c, d, tally.pts, tally.halfCut);
+      }
+
+      const shieldEl = document.getElementById("r2-shield-pill");
+      if (shieldEl) {
+        if (tally.mistakes === 0) {
+          shieldEl.className = "pill pill-green";
+          shieldEl.textContent = "🛡️ 1st Mistake VOID Shield: ACTIVE";
+        } else {
+          shieldEl.className = "pill pill-red";
+          shieldEl.textContent = `⚠️ Shield Used (${tally.mistakes} mistake${tally.mistakes > 1 ? "s" : ""}) · Next Wrong = -${tally.halfCut} pts`;
+        }
+      }
+      const lockEl = document.getElementById("r2-locked-pill");
+      if (lockEl) lockEl.textContent = `Locked: ${tally.lockedCount}/${p.questions.length}`;
+      const scoreEl = document.getElementById("r2-score-pill");
+      if (scoreEl) scoreEl.textContent = `Live Score: ${tally.liveScore}`;
+      const botEl = document.getElementById("r2-locked-bottom");
+      if (botEl) botEl.textContent = `${tally.lockedCount} of ${p.questions.length}`;
+    },
+
+    renderRound2() {
+      const p = this.roundCache.payload;
+      const decs = this.roundCache.r2Decisions || {};
+      const rem = this.state.timer ? this.state.timer.remainingSec : 0;
+      const tally = this.computeR2LocalTally();
 
       const casesHtml = p.questions.map((c, idx) => {
         const d = decs[c.id];
         const draftSel = this.roundCache.answers[c.id];
         if (d) {
-          let badge = `<span class="pill">Skipped · 0 pts</span>`;
-          if (!d.skipped) {
-            if (d.outcome === "correct") badge = `<span class="pill pill-green">✓ Correct · +${pts} pts</span>`;
-            else if (d.outcome === "void") badge = `<span class="pill pill-orange">🛡️ Wrong — 1st Mistake VOID (0 cut)</span>`;
-            else badge = `<span class="pill pill-red">✗ Wrong — Half Marks Cut (-${halfCut} pts)</span>`;
-          }
-          return `
-            <div class="q-card locked">
-              <div class="q-meta">
-                <strong>${escapeHtml(c.title)}</strong>
-                ${badge}
-              </div>
-              <div class="alert alert-info" style="margin-bottom:0;">
-                <strong>Cloud Takeaway:</strong> ${escapeHtml(c.takeaway)}
-              </div>
-            </div>
-          `;
+          return `<div class="q-card locked" id="r2-card-${c.id}">${this.r2LockedCardHtml(c, d, tally.pts, tally.halfCut)}</div>`;
         }
 
         return `
-          <div class="q-card">
+          <div class="q-card" id="r2-card-${c.id}">
             <div class="q-meta">
               <span class="pill pill-dark">Case ${idx + 1} / ${p.questions.length}</span>
-              <span class="pill">${escapeHtml(c.topic)} · +${pts} pts</span>
+              <span class="pill">${escapeHtml(c.topic)} · +${tally.pts} pts</span>
             </div>
             <h3 style="margin:0 0 6px; font-size:1rem;">${escapeHtml(c.title)}</h3>
             <div class="scenario-box">${escapeHtml(c.scenario)}</div>
@@ -2924,45 +3506,60 @@
       }).join("");
 
       $app.innerHTML = `
-        <div class="timer-banner">
-          <div>
-            <div style="font-weight:900; font-size:1rem;">${escapeHtml(p.title)}</div>
-            <div class="btn-row" style="margin-top:4px;">
-              ${shieldHtml}
-              <span class="pill">Locked: ${lockedCount}/${p.questions.length}</span>
-              <span class="pill pill-blue">Live Score: ${liveScore}</span>
+        <div id="r2-workspace">
+          ${this.disconnectBannerHtml()}
+          <div class="timer-banner">
+            <div>
+              <div style="font-weight:900; font-size:1rem;">${escapeHtml(p.title)} <span class="pill pill-orange ${this.state.timer.paused ? "" : "hidden"}" id="player-pause-pill">PAUSED</span></div>
+              <div class="btn-row" style="margin-top:4px;">
+                <span class="pill ${tally.mistakes === 0 ? "pill-green" : "pill-red"}" id="r2-shield-pill">
+                  ${tally.mistakes === 0 ? "🛡️ 1st Mistake VOID Shield: ACTIVE" : `⚠️ Shield Used (${tally.mistakes} mistake${tally.mistakes > 1 ? "s" : ""}) · Next Wrong = -${tally.halfCut} pts`}
+                </span>
+                <span class="pill" id="r2-locked-pill">Locked: ${tally.lockedCount}/${p.questions.length}</span>
+                <span class="pill pill-blue" id="r2-score-pill">Live Score: ${tally.liveScore}</span>
+              </div>
             </div>
+            <span class="timer-clock mono" id="player-clock">${formatTime(rem)}</span>
           </div>
-          <span class="timer-clock mono" id="player-clock">${formatTime(rem)}</span>
-        </div>
 
-        ${casesHtml}
+          ${casesHtml}
 
-        <div class="card card-strong" style="text-align:center;">
-          <p class="card-subtitle" style="margin-bottom:10px;">Locked <strong>${lockedCount} of ${p.questions.length}</strong> cases. Submit when finished (or auto-submits at 00:00).</p>
-          <button class="btn btn-primary btn-block" id="submit-r2-btn">Finish &amp; Submit Round 2</button>
+          <div class="card card-strong" style="text-align:center;">
+            <p class="card-subtitle" style="margin-bottom:10px;">Locked <strong id="r2-locked-bottom">${tally.lockedCount} of ${p.questions.length}</strong> cases. Submit when finished (or auto-submits at 00:00).</p>
+            <button class="btn btn-primary btn-block" id="submit-r2-btn">Finish &amp; Submit Round 2</button>
+          </div>
         </div>
       `;
 
+      this.bindDisconnectBanner();
+
+      // In-place option selection
       document.querySelectorAll("[data-r2-c]").forEach((btn) => {
         btn.onclick = () => {
-          this.roundCache.answers[btn.dataset.r2C] = Number(btn.dataset.r2Opt);
+          if (!this.roundCache) return;
+          const cid = btn.dataset.r2C;
+          this.roundCache.answers[cid] = Number(btn.dataset.r2Opt);
           this.saveRoundCache();
-          this.renderRound2();
+          const list = btn.closest(".option-list");
+          if (list) list.querySelectorAll(".option-btn").forEach((b) => b.classList.remove("selected"));
+          btn.classList.add("selected");
+          const lockBtn = document.querySelector(`[data-r2-lock="${cid}"]`);
+          if (lockBtn) lockBtn.disabled = false;
         };
       });
 
       document.querySelectorAll("[data-r2-lock]").forEach((btn) => {
         btn.onclick = () => {
+          if (!this.roundCache || this.roundCache.roundId !== "round2") return;
           const cid = btn.dataset.r2Lock;
           const c = p.questions.find((x) => x.id === cid);
           const sel = this.roundCache.answers[cid];
           if (!c || sel == null) return;
 
-          // Mandatory Confirmation Modal!
-          const warnText = mistakes === 0
+          const cur = this.computeR2LocalTally();
+          const warnText = cur.mistakes === 0
             ? `If wrong, this uses your <strong>1st Mistake VOID Shield</strong> (0 marks deducted).`
-            : `Your Void Shield is already used! If wrong, <strong>-${halfCut} marks (50%)</strong> will be cut.`;
+            : `Your Void Shield is already used! If wrong, <strong>-${cur.halfCut} marks (50%)</strong> will be cut.`;
 
           openModal(`
             <h3 class="card-title">Confirm &amp; Lock ${escapeHtml(c.title)}?</h3>
@@ -2971,7 +3568,7 @@
               <strong>Your Selection (${String.fromCharCode(65 + sel)}):</strong><br>
               ${escapeHtml(c.options[sel])}
             </div>
-            <div class="alert ${mistakes === 0 ? "alert-warn" : "alert-danger"}">${warnText}</div>
+            <div class="alert ${cur.mistakes === 0 ? "alert-warn" : "alert-danger"}">${warnText}</div>
             <div class="btn-row">
               <button class="btn btn-primary" id="r2-confirm-yes">Yes, Lock This Answer</button>
               <button class="btn" id="r2-confirm-no">Go Back</button>
@@ -2979,72 +3576,82 @@
           `);
           document.getElementById("r2-confirm-no").onclick = closeModal;
           document.getElementById("r2-confirm-yes").onclick = () => {
-            let outcome = "correct";
-            if (Number(sel) !== c.correctIndex) {
-              outcome = mistakes === 0 ? "void" : "penalty";
+            // Null-safe guard in case timer ended while modal was open
+            if (!this.roundCache || this.roundCache.roundId !== "round2") {
+              closeModal();
+              return;
             }
-            this.roundCache.r2Decisions[cid] = { skipped: false, selectedIndex: sel, outcome };
+            this.roundCache.r2Decisions[cid] = { skipped: false, selectedIndex: sel, outcome: "pending" };
             this.saveRoundCache();
             closeModal();
-            this.renderRound2();
+            this.updateR2CaseInPlace(cid);
+            // Send to Host for authoritative zero-leak verification!
+            this.send({ type: "LOCK_R2_CASE", caseId: cid, selectedIndex: sel, skipped: false });
           };
         };
       });
 
       document.querySelectorAll("[data-r2-skip]").forEach((btn) => {
         btn.onclick = () => {
+          if (!this.roundCache || this.roundCache.roundId !== "round2") return;
           const cid = btn.dataset.r2Skip;
           if (!confirm("Skip this case? You get 0 pts and it will NOT count as a mistake.")) return;
           this.roundCache.r2Decisions[cid] = { skipped: true, selectedIndex: null, outcome: "skipped" };
           this.saveRoundCache();
-          this.renderRound2();
+          this.updateR2CaseInPlace(cid);
+          this.send({ type: "LOCK_R2_CASE", caseId: cid, selectedIndex: null, skipped: true });
         };
       });
 
       document.getElementById("submit-r2-btn").onclick = () => this.submitRound2(false);
     },
 
-    /* ---------- ROUND 3: Dedicated Timer Short-Answer Cases (Best 4 of 5) ---------- */
+    /* ---------- ROUND 3: Keyboard-Safe Short-Answer Workspace ---------- */
     renderRound3() {
       const p = this.roundCache.payload;
       const q = p.question;
       const rem = this.state.timer ? this.state.timer.remainingSec : 0;
 
       $app.innerHTML = `
-        <div class="timer-banner">
-          <div>
-            <div style="font-weight:900; font-size:1rem;">${escapeHtml(p.title)} · Prompt ${p.promptIndex + 1}/${p.totalPrompts}</div>
-            <div style="font-size:0.78rem; color:#525866;">Dedicated Timer · Best ${p.bestOf} of ${p.totalPrompts} count · Max ${p.pointsPerQ} pts</div>
+        <div id="r3-workspace">
+          ${this.disconnectBannerHtml()}
+          <div class="timer-banner">
+            <div>
+              <div style="font-weight:900; font-size:1rem;">${escapeHtml(p.title)} · Prompt ${p.promptIndex + 1}/${p.totalPrompts} <span class="pill pill-orange ${this.state.timer.paused ? "" : "hidden"}" id="player-pause-pill">PAUSED</span></div>
+              <div style="font-size:0.78rem; color:#525866;">Dedicated Timer · Best ${p.bestOf} of ${p.totalPrompts} count · Max ${p.pointsPerQ} pts</div>
+            </div>
+            <span class="timer-clock mono" id="player-clock">${formatTime(rem)}</span>
           </div>
-          <span class="timer-clock mono" id="player-clock">${formatTime(rem)}</span>
-        </div>
 
-        <div class="card card-strong">
-          <div class="q-meta">
-            <span class="pill pill-blue">${escapeHtml(q.topic)}</span>
-            <span class="pill">Short Answer</span>
-          </div>
-          <h3 class="card-title">${escapeHtml(q.title)}</h3>
-          <div class="scenario-box">${escapeHtml(q.scenario)}</div>
-          <div style="font-weight:800; margin-bottom:10px;">${escapeHtml(q.prompt)}</div>
+          <div class="card card-strong">
+            <div class="q-meta">
+              <span class="pill pill-blue">${escapeHtml(q.topic)}</span>
+              <span class="pill">Short Answer</span>
+            </div>
+            <h3 class="card-title">${escapeHtml(q.title)}</h3>
+            <div class="scenario-box">${escapeHtml(q.scenario)}</div>
+            <div style="font-weight:800; margin-bottom:10px;">${escapeHtml(q.prompt)}</div>
 
-          <div class="field">
-            <label>Your Cloud Solution (1–3 crisp lines — explain which services &amp; WHY)</label>
-            <textarea id="r3-answer-input" placeholder="e.g. Move static files to S3 + CloudFront CDN so the origin server isn't overloaded, and add a Load Balancer with Auto Scaling...">${escapeHtml(this.roundCache.r3Text || "")}</textarea>
+            <div class="field">
+              <label>Your Cloud Solution (1–3 crisp lines — explain which services &amp; WHY)</label>
+              <textarea id="r3-answer-input" placeholder="e.g. Move static files to S3 + CloudFront CDN so the origin server isn't overloaded, and add a Load Balancer with Auto Scaling...">${escapeHtml(this.roundCache.r3Text || "")}</textarea>
+            </div>
+            <button class="btn btn-primary btn-block" id="submit-r3-btn">Confirm &amp; Submit Prompt ${p.promptIndex + 1}</button>
           </div>
-          <button class="btn btn-primary btn-block" id="submit-r3-btn">Confirm &amp; Submit Prompt ${p.promptIndex + 1}</button>
         </div>
       `;
 
+      this.bindDisconnectBanner();
       const ta = document.getElementById("r3-answer-input");
       ta.oninput = () => {
+        if (!this.roundCache) return;
         this.roundCache.r3Text = ta.value;
         this.saveRoundCache();
       };
       document.getElementById("submit-r3-btn").onclick = () => this.submitRound3Prompt(false);
     },
 
-    /* ---------- ROUND 4: Silent Crisis Finale (Role Split + 3B/3C Choice) ---------- */
+    /* ---------- ROUND 4: Silent Crisis Finale (Case-Insensitive 1-Role Lock + In-Place Selection) ---------- */
     renderRound4() {
       const p = this.roundCache.payload;
       const t = this.state.team;
@@ -3052,9 +3659,9 @@
         ? `<div class="alert alert-warn"><strong>Observer &amp; Learning Mode:</strong> Your team is below the competitive Finale cutoff, so you are playing unranked for pure cloud learning &amp; your final Report Card!</div>`
         : "";
 
-      // Step 1: If 3-member team hasn't picked 3B vs 3C yet
       if (t.size === 3 && !t.r4Mode) {
         $app.innerHTML = `
+          ${this.disconnectBannerHtml()}
           ${observerBanner}
           <div class="card card-strong">
             <span class="event-badge">${escapeHtml(p.storyTitle)}</span>
@@ -3080,6 +3687,7 @@
             </div>
           </div>
         `;
+        this.bindDisconnectBanner();
         document.getElementById("pick-3b").onclick = () => this.send({ type: "SET_R4_MODE", mode: "3B" });
         document.getElementById("pick-3c").onclick = () => this.send({ type: "SET_R4_MODE", mode: "3C" });
         return;
@@ -3088,7 +3696,6 @@
       const mode = t.r4Mode || (t.size === 4 ? "4S" : "3B");
       const tracks = mode === "3C" ? p.overviewTracks : p.specialistTracks;
 
-      // Step 2: If this phone already locked into a track, show the private role workspace
       const activeTrackId = this.roundCache.r4ActiveTrackId;
       if (activeTrackId) {
         const track = tracks.find((tr) => tr.id === activeTrackId);
@@ -3099,47 +3706,55 @@
             : p.minutesPerTrack * 60;
 
           $app.innerHTML = `
-            ${observerBanner}
-            <div class="timer-banner">
-              <div>
-                <div style="font-size:0.74rem; font-weight:800; color:${track.color}; text-transform:uppercase;">NO TALKING · PRIVATE ROLE (${escapeHtml(this.session.memberName)})</div>
-                <div style="font-weight:900; font-size:1.05rem;">${escapeHtml(track.name)} · ${escapeHtml(track.pillar)}</div>
-              </div>
-              <span class="timer-clock mono" id="r4-track-clock">${formatTime(rem4)}</span>
-            </div>
-
-            <div class="card" style="border-left:5px solid ${track.color};">
-              <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">30-Second Role Primer (Read Before Answering!)</div>
-              <ul style="margin:0 0 0 18px; padding:0; font-size:0.86rem; line-height:1.5; color:#334155;">
-                ${track.primer.map((pt) => `<li>${escapeHtml(pt)}</li>`).join("")}
-              </ul>
-            </div>
-
-            ${track.questions.map((q, idx) => `
-              <div class="q-card">
-                <div class="q-meta">
-                  <span class="pill pill-dark">Crisis Task ${idx + 1} / ${track.questions.length}</span>
+            <div id="r4-workspace-active">
+              ${this.disconnectBannerHtml()}
+              ${observerBanner}
+              <div class="timer-banner">
+                <div>
+                  <div style="font-size:0.74rem; font-weight:800; color:${track.color}; text-transform:uppercase;">NO TALKING · PRIVATE ROLE (${escapeHtml(this.session.memberName)})</div>
+                  <div style="font-weight:900; font-size:1.05rem;">${escapeHtml(track.name)} · ${escapeHtml(track.pillar)}</div>
                 </div>
-                <div style="font-weight:700; font-size:0.95rem; line-height:1.45;">${escapeHtml(q.question)}</div>
-                <div class="option-list">
-                  ${q.options.map((opt, oi) => `
-                    <button type="button" class="option-btn ${Number(ans[q.id]) === oi ? "selected" : ""}" data-r4-q="${q.id}" data-r4-opt="${oi}">
-                      <span class="option-letter">${String.fromCharCode(65 + oi)}</span>
-                      <span>${escapeHtml(opt)}</span>
-                    </button>
-                  `).join("")}
-                </div>
+                <span class="timer-clock mono" id="r4-track-clock">${formatTime(rem4)}</span>
               </div>
-            `).join("")}
 
-            <button class="btn btn-primary btn-block" id="submit-r4-track">Submit My Role Track</button>
+              <div class="card" style="border-left:5px solid ${track.color};">
+                <div style="font-weight:800; font-size:0.86rem; margin-bottom:6px;">30-Second Role Primer (Read Before Answering!)</div>
+                <ul style="margin:0 0 0 18px; padding:0; font-size:0.86rem; line-height:1.5; color:#334155;">
+                  ${track.primer.map((pt) => `<li>${escapeHtml(pt)}</li>`).join("")}
+                </ul>
+              </div>
+
+              ${track.questions.map((q, idx) => `
+                <div class="q-card">
+                  <div class="q-meta">
+                    <span class="pill pill-dark">Crisis Task ${idx + 1} / ${track.questions.length}</span>
+                  </div>
+                  <div style="font-weight:700; font-size:0.95rem; line-height:1.45;">${escapeHtml(q.question)}</div>
+                  <div class="option-list">
+                    ${q.options.map((opt, oi) => `
+                      <button type="button" class="option-btn ${Number(ans[q.id]) === oi ? "selected" : ""}" data-r4-q="${q.id}" data-r4-opt="${oi}">
+                        <span class="option-letter">${String.fromCharCode(65 + oi)}</span>
+                        <span>${escapeHtml(opt)}</span>
+                      </button>
+                    `).join("")}
+                  </div>
+                </div>
+              `).join("")}
+
+              <button class="btn btn-primary btn-block" id="submit-r4-track">Submit My Role Track</button>
+            </div>
           `;
 
+          this.bindDisconnectBanner();
+          // In-place option selection
           document.querySelectorAll("[data-r4-q]").forEach((btn) => {
             btn.onclick = () => {
+              if (!this.roundCache) return;
               this.roundCache.answers[btn.dataset.r4Q] = Number(btn.dataset.r4Opt);
               this.saveRoundCache();
-              this.renderRound4();
+              const list = btn.closest(".option-list");
+              if (list) list.querySelectorAll(".option-btn").forEach((b) => b.classList.remove("selected"));
+              btn.classList.add("selected");
             };
           });
           document.getElementById("submit-r4-track").onclick = () => this.submitRound4Track(false);
@@ -3147,15 +3762,21 @@
         }
       }
 
-      // Step 3: Role Claim Board (No Talking! Each teammate claims 1 unique track)
+      // Role Claim Board — case-insensitive & enforces 1 role per teammate
       const claims = t.r4Claims || {};
       const completed = new Set(t.r4CompletedTracks || []);
+      const myNorm = normalizeName(this.session.memberName);
+      const myClaimedTrackId = Object.keys(claims).find((tid) => normalizeName(claims[tid]) === myNorm) || null;
+
       const cardsHtml = tracks.map((tr) => {
         const claimedBy = claims[tr.id];
         const isDone = completed.has(tr.id);
-        const isMine = claimedBy && claimedBy === this.session.memberName;
+        const isMine = claimedBy && normalizeName(claimedBy) === myNorm;
+        const blockedByMyOther = myClaimedTrackId && myClaimedTrackId !== tr.id;
+        const disabled = isDone || (claimedBy && !isMine) || blockedByMyOther;
+
         return `
-          <div class="track-card ${claimedBy && !isMine ? "claimed" : ""}">
+          <div class="track-card ${disabled && !isMine ? "claimed" : ""}">
             <div>
               <div class="track-bar" style="background:${tr.color};"></div>
               <h3 class="card-title" style="font-size:1rem;">${escapeHtml(tr.name)}</h3>
@@ -3166,21 +3787,22 @@
                   : `<span class="pill">Available</span>`}
               </div>
             </div>
-            <button class="btn btn-sm ${isDone ? "" : "btn-primary"} btn-block" data-claim-track="${tr.id}" ${isDone || (claimedBy && !isMine) ? "disabled" : ""}>
-              ${isDone ? "Completed" : isMine ? "Enter My Role →" : claimedBy ? "Taken" : "Lock This Role"}
+            <button class="btn btn-sm ${isDone ? "" : "btn-primary"} btn-block" data-claim-track="${tr.id}" ${disabled ? "disabled" : ""}>
+              ${isDone ? "Completed" : isMine ? "Enter My Role →" : claimedBy ? "Taken" : blockedByMyOther ? "You Already Have a Role" : "Lock This Role"}
             </button>
           </div>
         `;
       }).join("");
 
       $app.innerHTML = `
+        ${this.disconnectBannerHtml()}
         ${observerBanner}
         <div class="card card-strong">
           <span class="event-badge">${escapeHtml(p.storyTitle)} · Mode ${escapeHtml(mode)}</span>
           <h2 class="card-title">Claim Your Private Role (No Talking!)</h2>
           <p class="card-subtitle" style="margin-top:6px;">${escapeHtml(p.storyBrief)}</p>
           <div class="alert alert-info" style="margin-top:10px;">
-            Playing as: <strong>${escapeHtml(this.session.memberName)}</strong> · Dedicated track timer: <strong>${p.minutesPerTrack} min</strong>.
+            Playing as: <strong>${escapeHtml(this.session.memberName)}</strong> · Dedicated track timer: <strong>${p.minutesPerTrack} min</strong> · 1 unique role per teammate.
           </div>
           <div class="grid-2" style="margin-top:12px;">
             ${cardsHtml}
@@ -3188,9 +3810,12 @@
         </div>
       `;
 
+      this.bindDisconnectBanner();
       document.querySelectorAll("[data-claim-track]").forEach((btn) => {
         btn.onclick = () => {
-          this.send({ type: "CLAIM_R4_TRACK", trackId: btn.dataset.claimTrack, memberName: this.session.memberName });
+          if (!this.send({ type: "CLAIM_R4_TRACK", trackId: btn.dataset.claimTrack, memberName: this.session.memberName })) {
+            showToast("Offline — tap Reconnect first.");
+          }
         };
       });
     },
