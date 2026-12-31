@@ -3,13 +3,14 @@
  * ============================================================================ */
 
 :root {
-  --bg: #ffffff;
-  --bg-soft: #f7f8fa;
-  --bg-grid: rgba(17, 17, 17, 0.045);
-  --ink: #111111;
-  --ink-muted: #525866;
-  --border: #d9dee7;
-  --border-strong: #111111;
+  --bg: #f5efe4;
+  --bg-card: #fffdf8;
+  --bg-soft: #efe7d8;
+  --bg-grid: rgba(120, 96, 68, 0.06);
+  --ink: #1e1914;
+  --ink-muted: #5e5449;
+  --border: #ddd2c0;
+  --border-strong: #1e1914;
   --radius: 14px;
   --radius-sm: 9px;
 
@@ -39,9 +40,12 @@ html, body {
   color: var(--ink);
   background-color: var(--bg);
   background-image:
+    radial-gradient(rgba(155, 81, 224, 0.055) 1.2px, transparent 1.2px),
+    radial-gradient(rgba(255, 107, 0, 0.055) 1.2px, transparent 1.2px),
     linear-gradient(to right, var(--bg-grid) 1px, transparent 1px),
     linear-gradient(to bottom, var(--bg-grid) 1px, transparent 1px);
-  background-size: 24px 24px;
+  background-size: 28px 28px, 28px 28px, 24px 24px, 24px 24px;
+  background-position: 0 0, 14px 14px, 0 0, 0 0;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -54,8 +58,7 @@ html, body {
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(10px);
+  background: #fcf8f0;
   border-bottom: 2px solid var(--ink);
 }
 
@@ -196,11 +199,11 @@ html, body {
 
 /* ---------- Cards ---------- */
 .card {
-  background: #ffffff;
+  background: var(--bg-card);
   border: 1.5px solid var(--border);
   border-radius: var(--radius);
   padding: 20px;
-  box-shadow: var(--shadow-sm);
+  box-shadow: 0 3px 12px rgba(68, 48, 24, 0.06);
   margin-bottom: 16px;
   position: relative;
 }
@@ -659,7 +662,6 @@ tr:last-child td {
   position: fixed;
   inset: 0;
   background: rgba(17, 17, 17, 0.55);
-  backdrop-filter: blur(3px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -792,4 +794,373 @@ tr:last-child td {
   font-weight: 700;
   margin-bottom: 12px;
   flex-wrap: wrap;
+}
+
+/* ---------- v4 UX, Badges, Stepper & Shareable Report Card ---------- */
+.btn,
+.option-btn,
+.tab-btn {
+  min-height: 44px;
+}
+
+.timer-banner.sticky-round {
+  position: sticky;
+  top: 62px;
+  z-index: 30;
+  background: #ffffff;
+  box-shadow: var(--shadow-sm);
+}
+
+.progress-track {
+  width: 100%;
+  height: 6px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--blue);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.journey-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+}
+
+@media (max-width: 640px) {
+  .journey-stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.step-item {
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 10px;
+  background: #f8fafc;
+  font-size: 0.78rem;
+}
+
+.step-item.done {
+  border-color: var(--success);
+  background: #f0fdf4;
+  color: #14532d;
+}
+
+.step-item.current {
+  border: 2px solid var(--ink);
+  background: #eff6ff;
+  color: #1e3a8a;
+}
+
+.step-item.skipped {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+.team-pass {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 2px dashed var(--ink);
+  border-radius: var(--radius-sm);
+  background: #fafbfc;
+}
+
+.badge-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 10px;
+  margin: 10px 0 16px;
+}
+
+.badge-tile {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--ink);
+  background: #ffffff;
+}
+
+.badge-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #ffffff;
+}
+
+.badge-mini {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  margin-left: 5px;
+  color: #ffffff;
+  vertical-align: middle;
+}
+
+.bar-row {
+  margin-bottom: 10px;
+}
+
+.bar-row:last-child {
+  margin-bottom: 0;
+}
+
+.bar-row-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.82rem;
+  font-weight: 700;
+  margin-bottom: 4px;
+  gap: 8px;
+}
+
+.bar-bg {
+  width: 100%;
+  height: 10px;
+  background: #e5e7eb;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.bar-fg {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.tracker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  margin-top: 14px;
+}
+
+.tracker-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border);
+  background: #f8fafc;
+  font-size: 0.86rem;
+  flex-wrap: wrap;
+}
+
+.qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 16px;
+  border: 2px solid var(--ink);
+  border-radius: var(--radius);
+  background: #ffffff;
+  margin: 12px 0;
+}
+
+.qr-room-big {
+  font-size: 2.2rem;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  line-height: 1;
+}
+
+/* ---------- v5 Beige Polish, Pagination, Member Picker & 2-Min Review ---------- */
+.topbar::before {
+  content: "";
+  display: block;
+  height: 4px;
+  width: 100%;
+  background: linear-gradient(90deg, var(--purple) 0%, var(--lime) 33%, var(--blue) 66%, var(--orange) 100%);
+}
+
+.q-card {
+  background: var(--bg-card);
+  border: 1.5px solid var(--border);
+}
+
+.stat-box {
+  background: #faf5eb;
+  border-color: var(--border);
+}
+
+.scenario-box {
+  background: #f5efe2;
+  border-left: 4px solid var(--orange);
+  color: #2c241b;
+}
+
+.timer-banner.sticky-round {
+  background: #fcf8f0;
+  top: 64px;
+}
+
+.team-pass {
+  background: linear-gradient(135deg, #fffdf8 0%, #f5ecdc 100%);
+}
+
+/* Paginated Question / Case Navigator Pills */
+.q-nav-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.q-nav-pill {
+  min-width: 38px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  border: 1.5px solid var(--border);
+  background: var(--bg-card);
+  color: var(--ink);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.78rem;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.q-nav-pill.active {
+  border: 2px solid var(--ink);
+  background: var(--ink);
+  color: #ffffff;
+}
+
+.q-nav-pill.answered {
+  border-color: var(--blue);
+  background: #e0f0ff;
+  color: #0047a8;
+}
+
+.q-nav-pill.active.answered {
+  background: var(--blue);
+  color: #ffffff;
+  border-color: var(--ink);
+}
+
+.q-nav-pill.ok {
+  border-color: var(--success);
+  background: #dcfce7;
+  color: #14532d;
+}
+
+.q-nav-pill.void {
+  border-color: var(--orange);
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+.q-nav-pill.bad {
+  border-color: var(--danger);
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.q-nav-pill.skip {
+  border-color: #94a3b8;
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.q-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+/* Member Roster Picker ("Who are you?") */
+.member-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+
+@media (max-width: 520px) {
+  .member-picker-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.member-chip-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  min-height: 48px;
+  border-radius: var(--radius-sm);
+  border: 2px solid var(--border);
+  background: var(--bg-card);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 0.92rem;
+  font-weight: 800;
+  cursor: pointer;
+  text-align: left;
+}
+
+.member-chip-btn:hover {
+  border-color: var(--ink);
+  background: #f5efe2;
+}
+
+.member-chip-btn.leader {
+  border-color: var(--orange);
+  background: #fff7eb;
+}
+
+/* 2-Minute Post-Submit Answer Review */
+.review-item {
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border);
+  background: var(--bg-card);
+  margin-bottom: 10px;
+}
+
+.review-item.right {
+  border-left: 5px solid var(--success);
+  background: #f4fcf6;
+}
+
+.review-item.wrong {
+  border-left: 5px solid var(--danger);
+  background: #fef5f5;
+}
+
+.review-item.skipped {
+  border-left: 5px solid #94a3b8;
+  background: #f8fafc;
 }
